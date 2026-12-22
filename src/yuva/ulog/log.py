@@ -62,7 +62,7 @@ class ULog:
     """One structured array for each topic, with one record per logged message.
 
     The records are sorted by time. Nested formats are nested records. The arrays
-    are read only.
+    are read only. A bool is always stored as 0 or 1.
     """
     info: dict[str, Value]
     multi_info: dict[str, list[Value]]

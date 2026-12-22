@@ -3,7 +3,7 @@
 from pathlib import Path
 
 import pytest
-from ulog_builder import FIXTURES, fmt, header, info, subscribe
+from ulog_builder import FIXTURES, fmt, header, info, subscribe, text
 
 from yuva.cli import main
 from yuva.info import describe, px4_version
@@ -44,6 +44,22 @@ def test_info_for_an_empty_log() -> None:
     assert "PX4 version:  unknown" in output
     assert "Logged time:  unknown" in output
     assert "Topics:       0" in output
+
+
+def test_logged_time_of_a_log_with_only_text_messages() -> None:
+    log = parse_ulog(
+        header(timestamp=1_000_000)
+        + text("6", 3_500_000, b"later")
+        + text("6", 2_000_000, b"earlier")
+    )
+
+    assert "Logged time:  2.5 s (0 min 2 s)" in describe(log)
+
+
+def test_bool_is_not_a_version_number() -> None:
+    assert px4_version(parse_ulog(header() + info("bool ver_sw_release", b"\1"))) == (
+        "unknown"
+    )
 
 
 def test_topic_without_data() -> None:

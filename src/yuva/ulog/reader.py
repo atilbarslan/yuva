@@ -7,14 +7,15 @@ file, it searches for the next synchronization message.
 
 import re
 import struct
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Iterator
 from dataclasses import dataclass, field
 from itertools import pairwise
 from os import PathLike
 from pathlib import Path
-from typing import NamedTuple
+from typing import Any, NamedTuple
 
 import numpy as np
+from numpy.typing import NDArray
 
 from yuva.ulog.errors import ULogError
 from yuva.ulog.formats import (
@@ -163,7 +164,8 @@ class _Reader:
         self.configuration_defaults: dict[str, Scalar] = {}
         self.texts: list[LogText] = []
         self.dropouts: list[int] = []
-        # The definitions end at the first subscription or text message.
+        # Spec section "Definitions Section": it ends before the first subscription
+        # or text message. A tagged text is a text message too.
         self.in_definitions = True
         # All messages before this place were already checked by _leads_to_message.
         self.trusted_until = 0
@@ -251,6 +253,11 @@ class _Reader:
         used = tuple(offset for offset in offsets if offset)
         if not used:
             raise ULogError("log should have appended data, but all offsets are zero")
+        # A writer must fill the first offset that is zero.
+        if 0 in offsets[: len(used)]:
+            self.warnings.add(
+                f"offsets of appended data have a zero before a used one: {offsets}"
+            )
         if any(later <= earlier for earlier, later in pairwise((end - 1, *used))):
             raise ULogError(f"offsets of appended data are not valid: {used}")
         return end, used
@@ -430,6 +437,12 @@ class _Reader:
 
         match content:
             case Format(name=name):
+                # Spec section "Data Section": its list has no format message.
+                if not self.in_definitions:
+                    self.warnings.add(
+                        f"format {name!r} is defined after the definitions section",
+                        start,
+                    )
                 if self.formats.setdefault(name, content) != content:
                     self.warnings.add(
                         f"second definition of format {name!r} was ignored", start
@@ -538,5 +551,48 @@ class _Reader:
             )
             # A stable sort keeps the file order of records with the same time.
             records = records[np.argsort(times, kind="stable")]
-            records.flags.writeable = False
+        records = self._clean_bools(topic.key, records)
+        records.flags.writeable = False
         return records
+
+    def _clean_bools(self, key: TopicKey, records: Records) -> Records:
+        """Set every true bool to 1. Some logs hold other bytes in bool fields."""
+        topic = key.name if key.multi_id == 0 else f"{key.name} ({key.multi_id})"
+        wrong = []
+        for path in _bool_fields(records.dtype):
+            count = int(np.count_nonzero(_raw_bools(records, path) > 1))
+            if count:
+                wrong.append(path)
+                values, verb = (
+                    ("value", "it was") if count == 1 else ("values", "they were")
+                )
+                self.warnings.add(
+                    f"bool field {topic}.{'.'.join(path)} held {count} {values} "
+                    f"other than 0 and 1; {verb} set to 1"
+                )
+        # A sorted array is already a copy. An array over the file bytes is not.
+        if wrong and not records.flags.owndata:
+            records = records.copy()
+        for path in wrong:
+            raw = _raw_bools(records, path)
+            np.minimum(raw, 1, out=raw)
+        return records
+
+
+def _bool_fields(dtype: np.dtype[Any]) -> Iterator[tuple[str, ...]]:
+    """Yield the path of each bool field. Nested formats have longer paths."""
+    for name in dtype.names or ():
+        # The base of an array field is the type of one element.
+        base = dtype[name].base
+        if base.kind == "b":
+            yield (name,)
+        for path in _bool_fields(base):
+            yield (name, *path)
+
+
+def _raw_bools(records: Records, path: tuple[str, ...]) -> NDArray[np.uint8]:
+    """Return the bytes of a bool field. This is a view and not a copy."""
+    column: NDArray[Any] = records
+    for name in path:
+        column = column[name]
+    return column.view(np.uint8)

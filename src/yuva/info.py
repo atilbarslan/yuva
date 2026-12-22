@@ -36,7 +36,8 @@ def px4_version(log: ULog) -> str:
     """Return the version number and the git hash as far as the log has them."""
     parts = []
     release = log.info.get("ver_sw_release")
-    if isinstance(release, int):
+    # A bool is also an int in Python.
+    if isinstance(release, int) and not isinstance(release, bool):
         major, minor, patch, kind = (release & 0xFFFFFFFF).to_bytes(4, "big")
         name = next((name for low, name in RELEASE_TYPES if kind >= low), "development")
         parts.append(f"v{major}.{minor}.{patch} ({name})")
@@ -47,8 +48,12 @@ def px4_version(log: ULog) -> str:
 
 
 def _logged_time(log: ULog) -> str:
-    """The time from the start of logging to the last record."""
+    """The time from the start of logging to the last record.
+
+    A log without records can still have text messages, so their time is used then.
+    """
     ends = [int(data["timestamp"][-1]) for data in log.topics.values() if len(data)]
+    ends = ends or [text.timestamp for text in log.texts]
     if not ends or max(ends) < log.start_timestamp:
         return "unknown"
     seconds = (max(ends) - log.start_timestamp) / MICROSECONDS

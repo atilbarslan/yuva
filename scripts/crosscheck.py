@@ -33,6 +33,7 @@ ROUNDS = 3
 FORMS = {
     "char": "char array: numbers in pyulog, byte string here",
     "bool": "bool: number in pyulog, bool here",
+    "bool byte": "non-canonical bool byte: raw byte in pyulog, set to 1 here",
     "padding": "padding fields: shown in pyulog, hidden here",
     "empty": "topic without data: missing in pyulog, empty array here",
     "order": "records out of time order: file order in pyulog, sorted here",
@@ -159,6 +160,12 @@ def _compare_columns(
             theirs = columns.pop(f"{name}[0]", None)
         if form:
             result.forms[form] += 1
+        if form == "bool" and theirs is not None:
+            # A byte other than 0 and 1 is still true. Our reader sets it to 1.
+            wrong = np.count_nonzero(theirs.view("u1") > 1)
+            if wrong:
+                result.forms["bool byte"] += int(wrong)
+                theirs = (theirs != 0).astype(theirs.dtype)
         problem = _difference(ours, theirs)
         if problem:
             result.different_fields += 1
@@ -379,7 +386,7 @@ def _describe(short: str, log: ULog, other: PyULog) -> str:
         if key.name == "parameter_update"
     )
     return (
-        f"{short}: {px4_version(log)[:24]}, appended parts: "
+        f"{short}: {px4_version(log)}, appended parts: "
         f"{len(log.appended_offsets)}, dropouts: {len(log.dropouts)}, "
         f"parameter changes: {len(log.changed_parameters)}, "
         f"parameter_update records: {updates}, "

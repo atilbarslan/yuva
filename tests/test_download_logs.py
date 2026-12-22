@@ -1,15 +1,26 @@
 """Tests for the selection of the public logs. They do not use the network."""
 
 import gzip
+import hashlib
+import io
 import json
+import time
+import urllib.request
+from collections.abc import Iterator
+from email.message import Message
 from pathlib import Path
 
+import download_logs
 import pytest
 from download_logs import (
     MINOR_VERSIONS,
     Entry,
     ListedLog,
+    Pace,
     download,
+    file_size,
+    find_appended_online,
+    has_appended_data,
     parse_entries,
     read_list,
     select,
@@ -117,6 +128,134 @@ def test_logs_with_appended_data_come_first() -> None:
 
     assert set(seen) == set(crashes)
     assert chosen[:2] == seen[:2]
+
+
+def test_the_search_for_appended_data_stops_early(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    crashes = [entry(i)._replace(rating="crash_sw_hw") for i in range(50)]
+    crashes.sort(key=lambda e: e.order)
+    asked: list[Entry] = []
+
+    def has_appended_data(candidate: Entry) -> bool:
+        asked.append(candidate)
+        return candidate in (crashes[3], crashes[6], crashes[9])
+
+    monkeypatch.setattr(download_logs, "has_appended_data", has_appended_data)
+
+    chosen = select(crashes, lambda _: True, find_appended_online)
+
+    assert chosen[:2] == [crashes[3], crashes[6]]
+    assert asked == crashes[:7]
+
+
+LOG_ID = "a" * 36
+CONTENT = b"new content" * 100_000
+SHA256 = hashlib.sha256(CONTENT).hexdigest()
+
+
+class Answer(io.BytesIO):
+    """An answer of the server. It counts how much is read at once."""
+
+    def __init__(self, content: bytes, length: int) -> None:
+        super().__init__(content)
+        self.headers = Message()
+        self.headers["Content-Length"] = str(length)
+        self.largest = 0
+
+    def read(self, size: int | None = -1, /) -> bytes:
+        piece = super().read(size)
+        self.largest = max(self.largest, len(piece))
+        return piece
+
+
+@pytest.fixture
+def server(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Iterator[list[Answer]]:
+    """Gives the prepared answers and uses a temporary data folder."""
+    answers: list[Answer] = []
+    monkeypatch.setattr(download_logs, "PACE", Pace())
+    monkeypatch.setattr(download_logs, "DATA_FOLDER", tmp_path / "data")
+    monkeypatch.setattr(urllib.request, "urlopen", lambda *_, **__: answers.pop(0))
+    yield answers
+    assert answers == []
+
+
+def test_at_most_10_requests_per_minute(
+    server: list[Answer], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """All three kinds of requests share one limit."""
+    now = 100.0
+    starts: list[float] = []
+
+    def sleep(seconds: float) -> None:
+        nonlocal now
+        now += seconds
+
+    def urlopen(*_: object, **__: object) -> Answer:
+        nonlocal now
+        starts.append(now)
+        now += 1.5  # the time that the answer takes
+        return Answer(CONTENT, len(CONTENT))
+
+    monkeypatch.setattr(time, "monotonic", lambda: now)
+    monkeypatch.setattr(time, "sleep", sleep)
+    monkeypatch.setattr(urllib.request, "urlopen", urlopen)
+
+    for number in range(10):
+        file_size(entry(number))
+        has_appended_data(entry(number))
+        download(f"{number:036}")
+
+    assert len(starts) == 30
+    # The first request starts at once. The others keep the distance.
+    assert starts == [100.0 + 6 * index for index in range(30)]
+
+
+def test_no_wait_after_a_long_break(monkeypatch: pytest.MonkeyPatch) -> None:
+    times = iter([100.0, 100.0, 500.0, 500.0])
+    monkeypatch.setattr(time, "monotonic", lambda: next(times))
+    monkeypatch.setattr(time, "sleep", lambda _: pytest.fail("no wait is needed"))
+
+    pace = Pace()
+    pace.wait()
+    pace.wait()
+
+
+def test_download_in_pieces(server: list[Answer]) -> None:
+    answer = Answer(CONTENT, len(CONTENT))
+    server.append(answer)
+
+    path = download(LOG_ID, SHA256)
+
+    assert path.read_bytes() == CONTENT
+    assert answer.largest < len(CONTENT)
+    assert list(path.parent.iterdir()) == [path]
+    # The second call finds a good file and sends no request.
+    assert download(LOG_ID, SHA256) == path
+
+
+@pytest.mark.parametrize("sha256", [SHA256, None])
+def test_a_wrong_or_unknown_file_is_downloaded_again(
+    server: list[Answer], capsys: pytest.CaptureFixture[str], sha256: str | None
+) -> None:
+    path = download_logs.DATA_FOLDER / f"{LOG_ID}.ulg"
+    path.parent.mkdir()
+    path.write_bytes(b"old")
+    server.append(Answer(CONTENT, len(CONTENT)))
+
+    download(LOG_ID, sha256)
+
+    assert path.read_bytes() == CONTENT
+    assert "SHA-256 sum, downloading it again" in capsys.readouterr().out
+
+
+def test_an_interrupted_download_leaves_no_file(server: list[Answer]) -> None:
+    server.append(Answer(CONTENT[:500], len(CONTENT)))
+
+    with pytest.raises(OSError, match="ended after 500 of"):
+        download(LOG_ID, SHA256)
+
+    assert list(download_logs.DATA_FOLDER.iterdir()) == []
 
 
 def test_list_file(tmp_path: Path) -> None:

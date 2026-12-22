@@ -17,6 +17,7 @@ from ulog_builder import (
     message,
     multi_info,
     subscribe,
+    tagged_text,
     text,
 )
 
@@ -184,6 +185,20 @@ def test_two_appended_parts() -> None:
     assert parse_ulog(log_bytes).appended_offsets == offsets[:2]
 
 
+def test_zero_offset_before_a_used_one_gives_a_warning() -> None:
+    body = CPU + subscribe("cpu") + data(0, "Qf", 1, 0.0) + b"\xff"
+    offset = len(header() + flag_bits() + body)
+    flags = flag_bits(incompat=APPENDED, offsets=(0, offset, 0))
+
+    log = parse_ulog(header() + flags + body + data(0, "Qf", 2, 0.0))
+
+    assert log.appended_offsets == (offset,)
+    assert log.topics[TopicKey("cpu")]["timestamp"].tolist() == [1, 2]
+    assert log.warnings[0] == (
+        f"offsets of appended data have a zero before a used one: [0, {offset}, 0]"
+    )
+
+
 def test_file_can_end_before_the_appended_data() -> None:
     flags = flag_bits(incompat=APPENDED, offsets=(5000, 6000, 0))
 
@@ -278,7 +293,7 @@ GOOD = subscribe("cpu") + data(0, "Qf", 5, 1.0)
         (fmt("b:float x;"), subscribe("b", 1), "'b' has no timestamp"),
         (fmt("b:uint32_t timestamp;"), subscribe("b", 1), "not a uint64_t"),
         (fmt("b:c x;"), subscribe("b", 1), "'b' uses unknown type 'c'"),
-        (GOOD + fmt("b:uint64_t timestamp;"), subscribe("b"), "two subscriptions"),
+        (fmt("b:uint64_t timestamp;") + GOOD, subscribe("b"), "two subscriptions"),
         (GOOD, data(0, "Q", 1), "'cpu' has 8 bytes, but its format needs 12 to 12"),
         (GOOD, data(0, "Qfb", 1, 0.0, 1), "'cpu' has 13 bytes"),
         (b"", message("F", b"no colon"), "no valid message name"),
@@ -286,6 +301,8 @@ GOOD = subscribe("cpu") + data(0, "Qf", 5, 1.0)
         (b"", message("I", b"\x09int8_t"), "key is not valid"),
         (b"", info("esc x", b"1"), "key is not valid"),
         (b"", info("int8_t x y", b"1"), "key is not valid"),
+        (b"", info("float[0] x", b""), "'x' is an array of length 0"),
+        (b"", multi_info("uint8_t[0] x", b""), "'x' is an array of length 0"),
         (b"", info("int32_t x", b"123"), "'x' has 3 bytes, but it needs 4"),
         (b"", multi_info("char[1] x", b"1", continued=2), "wrong is_continued"),
         (b"", info("double x", bytes(8), "P"), "not an int32_t or a float"),
@@ -312,6 +329,35 @@ def test_wrong_message_is_skipped_with_a_warning(
     (warning,) = log.warnings
     assert text in warning
     assert warning.endswith(f"(at byte {len(start)})")
+
+
+def test_format_after_the_definitions_is_used_with_a_warning() -> None:
+    late = fmt("b:uint64_t timestamp;")
+    start = header() + CPU + GOOD
+
+    log = parse_ulog(start + late + subscribe("b", 1) + data(1, "Q", 9))
+
+    assert int(log.topics[TopicKey("b")]["timestamp"][0]) == 9
+    assert log.warnings == [
+        f"format 'b' is defined after the definitions section (at byte {len(start)})"
+    ]
+
+
+@pytest.mark.parametrize("ending", [text("6", 1, b"hi"), tagged_text("6", 2, 1, b"hi")])
+def test_text_messages_end_the_definitions(ending: bytes) -> None:
+    log = parse_ulog(header() + CPU + ending + fmt("b:uint64_t timestamp;"))
+
+    (warning,) = log.warnings
+    assert "format 'b' is defined after the definitions section" in warning
+
+
+def test_default_parameter_is_allowed_after_the_definitions() -> None:
+    value = struct.pack("<f", 0.5)
+
+    log = parse_ulog(header() + CPU + GOOD + default_parameter(1, "float A", value))
+
+    assert log.system_defaults == {"A": 0.5}
+    assert log.warnings == []
 
 
 def test_equal_warnings_are_counted() -> None:
@@ -383,3 +429,72 @@ def test_nan_stays_nan() -> None:
 
     (topic,) = log.topics.values()
     assert np.isnan(topic["load"]).tolist() == [True]
+
+
+# Bool fields
+
+
+FLAGS = fmt("inner:bool a;bool[2] b;") + fmt(
+    "flags:uint64_t timestamp;bool on;inner[2] in;bool _padding0;uint8_t number;"
+)
+
+
+def flags_record(time: int, *values: int) -> bytes:
+    return data(0, "Q9B", time, *values)
+
+
+def test_bool_bytes_become_0_and_1() -> None:
+    log = parse_ulog(
+        header()
+        + FLAGS
+        + subscribe("flags")
+        + flags_record(1, 70, 1, 0, 1, 0, 2, 255, 70, 70)
+        + flags_record(2, 219, 0, 0, 0, 0, 0, 3, 70, 70)
+        + flags_record(3, 0, 0, 0, 0, 3, 0, 0, 70, 70)
+    )
+
+    records = log.topics[TopicKey("flags")]
+    assert records["on"].view("u1").tolist() == [1, 1, 0]
+    assert records["in"]["a"].view("u1").tolist() == [[1, 0], [0, 0], [0, 1]]
+    assert records["in"]["b"].view("u1").tolist() == [
+        [[0, 1], [1, 1]],
+        [[0, 0], [0, 1]],
+        [[0, 0], [0, 0]],
+    ]
+    # Other types keep their value. Padding is not checked.
+    assert records["number"].tolist() == [70, 70, 70]
+    assert not records.flags.writeable
+    assert log.warnings == [
+        "bool field flags.on held 2 values other than 0 and 1; they were set to 1",
+        "bool field flags.in.a held 1 value other than 0 and 1; it was set to 1",
+        "bool field flags.in.b held 3 values other than 0 and 1; they were set to 1",
+    ]
+
+
+def test_bool_bytes_are_corrected_in_sorted_records() -> None:
+    log = parse_ulog(
+        header()
+        + fmt("flags:uint64_t timestamp;bool on;")
+        + subscribe("flags", multi_id=1)
+        + data(0, "QB", 2, 70)
+        + data(0, "QB", 1, 0)
+    )
+
+    records = log.topics[TopicKey("flags", 1)]
+    assert records["on"].view("u1").tolist() == [0, 1]
+    assert not records.flags.writeable
+    assert "bool field flags (1).on held 1 value " in log.warnings[1]
+
+
+def test_good_bool_fields_are_not_copied() -> None:
+    log = parse_ulog(
+        header()
+        + fmt("flags:uint64_t timestamp;bool on;")
+        + subscribe("flags")
+        + data(0, "QB", 1, 1)
+    )
+
+    records = log.topics[TopicKey("flags")]
+    assert not records.flags.owndata
+    assert not records.flags.writeable
+    assert log.warnings == []

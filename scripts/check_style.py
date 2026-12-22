@@ -1,8 +1,9 @@
 """Check the writing style of the text in this repo.
 
 The script reads every Markdown file and Python file that git tracks. In Python
-files it reads only the comments and the docstrings. In Markdown files it skips
-code blocks and inline code.
+files it reads only the comments, the docstrings and other texts that stand alone.
+Such a text often explains the field or the variable above it. In Markdown files it
+skips code blocks and inline code.
 
 Errors make the script fail. Long sentences are only listed as warnings.
 The rules are explained in CONTRIBUTING.md.
@@ -23,7 +24,8 @@ MAX_WORDS = 25
 # Each pattern also matches common endings of the word.
 BANNED_WORDS = re.compile(
     r"\b(?:seamless\w*|robust\w*|cutting[- ]edge|leverag\w*|powerful\w*"
-    r"|comprehensive\w*|delv(?:e|es|ed|ing)|unleash\w*|game[- ]chang\w*)\b",
+    r"|comprehensive\w*|delv(?:e|es|ed|ing)|unleash\w*|game[- ]chang\w*"
+    r"|holistic\w*|meticulous\w*|streamlin\w*)\b",
     re.IGNORECASE,
 )
 EMOJI = re.compile(
@@ -82,28 +84,36 @@ def markdown_prose(source: str) -> str:
 
 
 def python_prose(source: str) -> str:
-    """Return only comments and docstrings. Line numbers stay the same."""
+    """Return only comments and texts that stand alone, such as docstrings.
+
+    Line numbers stay the same.
+    """
     lines = [""] * (source.count("\n") + 2)
 
-    for token in tokenize.generate_tokens(io.StringIO(source).readline):
-        if token.type == tokenize.COMMENT:
-            lines[token.start[0] - 1] = token.string.lstrip("#")
-
     for node in ast.walk(ast.parse(source)):
-        if not isinstance(
-            node, ast.Module | ast.ClassDef | ast.FunctionDef | ast.AsyncFunctionDef
+        if not (
+            isinstance(node, ast.Expr)
+            and isinstance(node.value, ast.Constant)
+            and isinstance(node.value.value, str)
         ):
             continue
-        if ast.get_docstring(node, clean=False) is None:
-            continue
-        literal = ast.get_source_segment(source, node.body[0]) or ""
+        literal = ast.get_source_segment(source, node) or ""
         quote = QUOTES.match(literal)
         if quote:
             literal = literal[quote.end() :].removesuffix(quote[1])
         for offset, text in enumerate(literal.split("\n")):
-            lines[node.body[0].lineno - 1 + offset] = text
+            _add_text(lines, node.lineno - 1 + offset, text)
+
+    for token in tokenize.generate_tokens(io.StringIO(source).readline):
+        if token.type == tokenize.COMMENT:
+            _add_text(lines, token.start[0] - 1, token.string.lstrip("#"))
 
     return "\n".join(lines)
+
+
+def _add_text(lines: list[str], index: int, text: str) -> None:
+    """Add text to a line. A docstring and a comment can share one line."""
+    lines[index] = f"{lines[index]} {text}" if lines[index] else text
 
 
 def sentences(prose: str) -> Iterator[tuple[int, int]]:
@@ -161,7 +171,16 @@ def tracked_files(root: Path) -> list[Path]:
 def main(root: Path | None = None) -> int:
     """Check all files and return the exit code."""
     root = root or Path(__file__).resolve().parents[1]
-    files = tracked_files(root)
+    try:
+        files = tracked_files(root)
+    except FileNotFoundError:
+        print("error: git is not installed or the folder is missing", file=sys.stderr)
+        return 1
+    except subprocess.CalledProcessError as error:
+        reason = error.stderr.decode(errors="replace").strip()
+        print(f"error: git cannot list the files in {root}: {reason}", file=sys.stderr)
+        print("Run this script in a clone of the repo.", file=sys.stderr)
+        return 1
     errors = warnings = 0
     for path in files:
         for finding in check_text(path.read_text(encoding="utf-8"), path.suffix):
