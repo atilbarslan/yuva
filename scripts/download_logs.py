@@ -6,9 +6,9 @@ Git ignores the data/ folder. The logs belong to other people, so they must not
 enter the repo.
 
 With --select, it makes a new selection from the public list of PX4 Flight Review
-and writes docs/crosscheck_logs.txt. It sends one request at a time and waits
-between them. Do not run it again to get other results. The selection does not
-look at the result of our reader. The rule is:
+and writes docs/crosscheck_logs.txt. This can take more than half an hour. Do not
+run it again to get other results. The selection does not look at the result of our
+reader. The rule is:
 
 1. Take only logs that have a PX4 version from v1.5 to v1.18, last between 1 and 20
    minutes and do not come from a simulator.
@@ -19,6 +19,8 @@ look at the result of our reader. The rule is:
 4. No vehicle is used twice. No file is larger than 50 MB.
 5. If several logs fit, take the one with the lowest SHA-256 sum of its log ID.
    This order is random but always the same.
+
+Both modes send one request at a time and at most 10 requests per minute.
 """
 
 import argparse
@@ -32,7 +34,7 @@ import time
 import urllib.request
 from collections import Counter
 from collections.abc import Callable, Iterable, Iterator
-from concurrent.futures import ThreadPoolExecutor
+from http.client import HTTPResponse
 from pathlib import Path
 from typing import NamedTuple
 
@@ -43,9 +45,8 @@ DATA_FOLDER = ROOT / "data"
 LIST_URL = "https://review.px4.io/dbinfo"
 DOWNLOAD_URL = "https://review.px4.io/download?log="
 USER_AGENT = "yuva-crosscheck"
-WORKERS = 4
-# The wait before each request of a new selection, in seconds.
-PAUSE = 0.5
+# At most 10 requests per minute. This is the time between two requests in seconds.
+REQUEST_INTERVAL = 6.0
 
 MINOR_VERSIONS = range(5, 19)
 MIN_SECONDS = 60
@@ -165,21 +166,43 @@ def select(
     return chosen
 
 
+class Pace:
+    """Keeps the time between two requests."""
+
+    def __init__(self) -> None:
+        self._next_start = 0.0
+
+    def wait(self) -> None:
+        """Wait until the next request is allowed."""
+        delay = self._next_start - time.monotonic()
+        if delay > 0:
+            time.sleep(delay)
+        self._next_start = time.monotonic() + REQUEST_INTERVAL
+
+
+PACE = Pace()
+
+
+def send(url: str, method: str = "GET", **headers: str) -> HTTPResponse:
+    """Send one request. Every request of this script goes through here."""
+    PACE.wait()
+    request = urllib.request.Request(
+        url, headers={"User-Agent": USER_AGENT, **headers}, method=method
+    )
+    response: HTTPResponse = urllib.request.urlopen(request, timeout=60)
+    return response
+
+
 def open_url(url: str, **headers: str) -> bytes:
     """Load a small answer from the server."""
-    request = urllib.request.Request(url, headers={"User-Agent": USER_AGENT, **headers})
-    with urllib.request.urlopen(request, timeout=60) as response:
-        content: bytes = response.read()
-    return content
+    with send(url, **headers) as response:
+        return response.read()
 
 
 def file_size(entry: Entry) -> int:
     """Ask the server for the size of a log. 0 means that the log is missing."""
-    request = urllib.request.Request(
-        DOWNLOAD_URL + entry.log_id, headers={"User-Agent": USER_AGENT}, method="HEAD"
-    )
     try:
-        with urllib.request.urlopen(request, timeout=60) as response:
+        with send(DOWNLOAD_URL + entry.log_id, method="HEAD") as response:
             return int(response.headers.get("Content-Length", 0))
     except OSError:
         return 0
@@ -201,7 +224,6 @@ def has_appended_data(entry: Entry) -> bool:
 def find_appended_online(entries: list[Entry]) -> Iterator[Entry]:
     """Yield the logs that have appended data. Look at a log only when needed."""
     for entry in entries:
-        time.sleep(PAUSE)
         if has_appended_data(entry):
             yield entry
 
@@ -258,11 +280,7 @@ def download(log_id: str, sha256: str | None = None) -> Path:
 
 def _save(url: str, path: Path) -> None:
     """Write the answer of the server to a file in small pieces."""
-    request = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
-    with (
-        urllib.request.urlopen(request, timeout=60) as response,
-        path.open("wb") as file,
-    ):
+    with send(url) as response, path.open("wb") as file:
         shutil.copyfileobj(response, file)
         size = file.tell()
         expected = response.headers.get("Content-Length")
@@ -276,19 +294,13 @@ def make_selection() -> None:
     print("loading the public list", flush=True)
     entries = parse_entries(open_url(LIST_URL))
     print(f"{len(entries)} logs in the list, selecting", flush=True)
-
-    def is_small(entry: Entry) -> bool:
-        time.sleep(PAUSE)
-        return 0 < file_size(entry) <= MAX_BYTES
-
-    chosen = select(entries, is_small, find_appended_online)
+    chosen = select(
+        entries, lambda entry: 0 < file_size(entry) <= MAX_BYTES, find_appended_online
+    )
     known = (
         {log.log_id: log.sha256 for log in read_list()} if LIST_FILE.exists() else {}
     )
-    paths = []
-    for entry in chosen:
-        time.sleep(PAUSE)
-        paths.append(download(entry.log_id, known.get(entry.log_id)))
+    paths = [download(entry.log_id, known.get(entry.log_id)) for entry in chosen]
     write_list(
         ListedLog(
             entry.log_id,
@@ -305,12 +317,7 @@ def make_selection() -> None:
 def download_listed() -> int:
     """Download all listed logs and check them. Return the exit code."""
     logs = read_list()
-    with ThreadPoolExecutor(WORKERS) as pool:
-        paths = list(
-            pool.map(
-                download, [log.log_id for log in logs], [log.sha256 for log in logs]
-            )
-        )
+    paths = [download(log.log_id, log.sha256) for log in logs]
     wrong = [
         path.name
         for log, path in zip(logs, paths, strict=True)

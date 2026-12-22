@@ -16,8 +16,11 @@ from download_logs import (
     MINOR_VERSIONS,
     Entry,
     ListedLog,
+    Pace,
     download,
+    file_size,
     find_appended_online,
+    has_appended_data,
     parse_entries,
     read_list,
     select,
@@ -133,20 +136,17 @@ def test_the_search_for_appended_data_stops_early(
     crashes = [entry(i)._replace(rating="crash_sw_hw") for i in range(50)]
     crashes.sort(key=lambda e: e.order)
     asked: list[Entry] = []
-    waits: list[float] = []
 
     def has_appended_data(candidate: Entry) -> bool:
         asked.append(candidate)
         return candidate in (crashes[3], crashes[6], crashes[9])
 
     monkeypatch.setattr(download_logs, "has_appended_data", has_appended_data)
-    monkeypatch.setattr(time, "sleep", waits.append)
 
     chosen = select(crashes, lambda _: True, find_appended_online)
 
     assert chosen[:2] == [crashes[3], crashes[6]]
     assert asked == crashes[:7]
-    assert waits == [download_logs.PAUSE] * 7
 
 
 LOG_ID = "a" * 36
@@ -173,10 +173,52 @@ class Answer(io.BytesIO):
 def server(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Iterator[list[Answer]]:
     """Gives the prepared answers and uses a temporary data folder."""
     answers: list[Answer] = []
+    monkeypatch.setattr(download_logs, "PACE", Pace())
     monkeypatch.setattr(download_logs, "DATA_FOLDER", tmp_path / "data")
     monkeypatch.setattr(urllib.request, "urlopen", lambda *_, **__: answers.pop(0))
     yield answers
     assert answers == []
+
+
+def test_at_most_10_requests_per_minute(
+    server: list[Answer], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """All three kinds of requests share one limit."""
+    now = 100.0
+    starts: list[float] = []
+
+    def sleep(seconds: float) -> None:
+        nonlocal now
+        now += seconds
+
+    def urlopen(*_: object, **__: object) -> Answer:
+        nonlocal now
+        starts.append(now)
+        now += 1.5  # the time that the answer takes
+        return Answer(CONTENT, len(CONTENT))
+
+    monkeypatch.setattr(time, "monotonic", lambda: now)
+    monkeypatch.setattr(time, "sleep", sleep)
+    monkeypatch.setattr(urllib.request, "urlopen", urlopen)
+
+    for number in range(10):
+        file_size(entry(number))
+        has_appended_data(entry(number))
+        download(f"{number:036}")
+
+    assert len(starts) == 30
+    # The first request starts at once. The others keep the distance.
+    assert starts == [100.0 + 6 * index for index in range(30)]
+
+
+def test_no_wait_after_a_long_break(monkeypatch: pytest.MonkeyPatch) -> None:
+    times = iter([100.0, 100.0, 500.0, 500.0])
+    monkeypatch.setattr(time, "monotonic", lambda: next(times))
+    monkeypatch.setattr(time, "sleep", lambda _: pytest.fail("no wait is needed"))
+
+    pace = Pace()
+    pace.wait()
+    pace.wait()
 
 
 def test_download_in_pieces(server: list[Answer]) -> None:

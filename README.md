@@ -261,8 +261,10 @@ python scripts/crosscheck.py
 
 **How the logs are downloaded.** The [PX4 documentation](https://docs.px4.io/main/en/dev_log/flight_log_analysis_statistical.html) says that the public logs can be downloaded in bulk. It names a script of the PX4 project for this. We wrote our own script, which uses the same public server. We keep the number of requests small:
 
+- Both modes send one request at a time and at most 10 requests per minute. The download of all 30 logs needs about 3 minutes or more.
+- The server forwards each request to its file storage. We count this as one request.
 - The normal download gets only the 30 listed logs. A log that is already in `data/` with the right SHA-256 sum is not downloaded again.
-- `--select` sends one request at a time and waits 0.5 s before each one. It stops the search for appended data as soon as it has enough logs.
+- `--select` stops the search for appended data as soon as it has enough logs.
 
 **Different forms of the same content.** The two readers show some content in a different form. The script translates it before it compares the values. The last column shows how often this was needed in the 30 logs.
 
@@ -402,7 +404,7 @@ After M1, an independent audit checked the code and the documents. The lead deci
 | Finding | Fix |
 |---|---|
 | `bool` fields in real logs can hold bytes such as 70. The reader kept these bytes | The reader sets them to 1 and adds a warning. The comparison with pyulog counts them |
-| The search for appended data asked for all 402 crash logs before it chose two | It stops when it has enough logs. A new selection sends one request at a time and waits between them |
+| The search for appended data asked for all 402 crash logs before it chose two | It stops when it has enough logs. Both modes send at most 10 requests per minute. Before, the normal download sent 4 requests at the same time |
 | A download was kept in memory. A failed download could leave a partial file | The script writes in small pieces and deletes the partial file after an error. It also notices a connection that ends too early |
 | A wrong file in `data/` was reported but not replaced | The script says so and downloads the file again |
 | A format in the data section gave no warning | It gives one now. None of the 30 real logs has this case |
@@ -451,7 +453,7 @@ These problems are open now.
 | After damage, all data up to the next synchronization message is lost. Without such a message, the rest of the file is lost | Read the warnings. They show how many bytes were skipped |
 | Real logs can hold `bool` bytes other than 0 and 1. This is solved: the reader sets them to 1. We do not know why PX4 writes them | Read the warnings. They name the field. Its content may have no meaning in this log |
 | The reader loads the whole file into memory. The largest file that works is not measured yet | Be careful with logs that are much larger than 40 MB |
-| A [post in the PX4 forum](https://discuss.px4.io/t/49391) says that the script of the PX4 project sends at most 10 requests per minute. Our script can be faster. The `robots.txt` file of the server also asks automatic programs not to read the site | Download only the listed logs. Do not run `--select` again without a reason |
+| A [post in the PX4 forum](https://discuss.px4.io/t/49391) says that the script of the PX4 project sends at most 10 requests per minute. Our script has the same limit. The `robots.txt` file of the server also asks automatic programs not to read the site | Download only the listed logs. Do not run `--select` again without a reason |
 | ULog stores no time for parameter changes. The limits `not_before` and `not_after` are approximate | Do not use them as exact times |
 | ULog stores no time for dropouts. The reader gives only their order and duration | None |
 | `tests/fixtures/` accepts every type of log. A log that belongs to another person could be added by mistake | Reviewers check each new file in that folder |
