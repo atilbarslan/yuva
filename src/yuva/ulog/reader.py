@@ -5,6 +5,7 @@ wrong message is skipped with a warning. If the reader loses its place in the
 file, it searches for the next synchronization message.
 """
 
+import re
 import struct
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
@@ -54,8 +55,9 @@ from yuva.ulog.messages import (
 # Spec section "Header Section": file magic, version and start time.
 MAGIC = b"ULog\x01\x12\x35"
 HEADER = struct.Struct("<7sBQ")
-# The specification describes the changes up to version 2.
-KNOWN_VERSIONS = (1, 2)
+# The spec gives 1 as the current value here, but its version history goes up to 2.
+# It does not describe 0. Two of the logs in docs/crosscheck_logs.txt have it.
+KNOWN_VERSIONS = (0, 1, 2)
 # Spec section "Definition & Data Section Message Header": size and type.
 MESSAGE_HEADER = struct.Struct("<HB")
 # Spec section "'B': Flag Bits Message".
@@ -64,8 +66,13 @@ DATA_APPENDED = 0x01
 # A complete synchronization message with its header.
 SYNC_MESSAGE = MESSAGE_HEADER.pack(len(SYNC_MAGIC), ord("S")) + SYNC_MAGIC
 
+# A message without a type and without content. Damaged files can have long blocks of
+# zero bytes, which look like many of these messages.
+ZEROS = re.compile(rb"(?:\0\0\0)+")
+
 DATA = ord("D")
 MSG_ID_SIZE = 2
+TIMESTAMP = struct.Struct("<Q")
 
 PARSERS: dict[int, Callable[[bytes], object]] = {
     ord("F"): parse_format,
@@ -100,6 +107,8 @@ class _Topic:
     # The limits for the size of a data message, with the msg_id.
     min_size: int
     max_size: int
+    # The place of the timestamp in a data message, with the msg_id.
+    timestamp_offset: int
     chunks: list[bytes] = field(default_factory=list)
 
 
@@ -107,6 +116,7 @@ class _NewTopic(NamedTuple):
     msg_id: int
     key: TopicKey
     layout: Layout
+    timestamp_offset: int
 
 
 class _Warnings:
@@ -144,6 +154,11 @@ class _Reader:
         self.multi_info: dict[str, list[list[KeyValue]]] = {}
         self.parameters: dict[str, Scalar] = {}
         self.changed_parameters: list[ParameterChange] = []
+        # Changes that still wait for the next message with a time.
+        self.waiting_changes: list[int] = []
+        # The last message with a time. For data it is read only when needed.
+        self.last_data: tuple[_Topic, int] | None = None
+        self.last_text: tuple[int, int] | None = None
         self.system_defaults: dict[str, Scalar] = {}
         self.configuration_defaults: dict[str, Scalar] = {}
         self.texts: list[LogText] = []
@@ -246,6 +261,9 @@ class _Reader:
         unpack = MESSAGE_HEADER.unpack_from
         header_size = MESSAGE_HEADER.size
         topics_by_id = self.topics_by_id
+        waiting_changes = self.waiting_changes
+        last_topic: _Topic | None = None
+        last_begin = 0
 
         while position + header_size <= part_end:
             size, kind = unpack(data, position)
@@ -257,11 +275,19 @@ class _Reader:
                 topic = topics_by_id.get(data[begin] | data[begin + 1] << 8)
                 if topic and topic.min_size <= size <= topic.max_size:
                     topic.chunks.append(data[begin + MSG_ID_SIZE : end])
+                    last_topic = topic
+                    last_begin = begin
+                    if waiting_changes:
+                        self._close_changes(self._data_time(topic, begin))
                     position = end
                     continue
 
+            if last_topic:
+                self.last_data = (last_topic, last_begin)
             position = self._read_other(kind, position, end, part_end)
 
+        if last_topic:
+            self.last_data = (last_topic, last_begin)
         if position < part_end:
             self._drop_end(position, part_end)
 
@@ -269,6 +295,12 @@ class _Reader:
         """Read one message that is not plain data. Return the next position."""
         if end > part_end:
             return self._find_sync(start, part_end)
+        zeros = ZEROS.match(self.data, start, part_end)
+        if zeros and self._leads_to_message(zeros.end(), part_end):
+            size = zeros.end() - start
+            self.warnings.add(f"block of {size} zero bytes was skipped", start)
+            return zeros.end()
+
         # A wrong size can hide good messages inside this one. A synchronization
         # message that starts in here shows this.
         limit = min(end + len(SYNC_MESSAGE) - 1, part_end)
@@ -320,6 +352,10 @@ class _Reader:
         """
         start = position
         while position > self.trusted_until and position != part_end:
+            zeros = ZEROS.match(self.data, position, part_end)
+            if zeros:
+                position = zeros.end()
+                continue
             begin = position + MESSAGE_HEADER.size
             if begin > part_end:
                 return False
@@ -374,8 +410,9 @@ class _Reader:
             raise ULogError(f"msg_id {msg_id} is used by two subscriptions")
         if name not in self.formats:
             raise ULogError(f"subscription to {name!r} has no format")
-        if key in self.topics:
-            return _NewTopic(msg_id, key, self.topics[key].layout)
+        known = self.topics.get(key)
+        if known:
+            return _NewTopic(msg_id, key, known.layout, known.timestamp_offset)
 
         layout = build_layouts(self.formats, [name])[name]
         fields = layout.dtype.fields
@@ -383,7 +420,8 @@ class _Reader:
             raise ULogError(f"topic {name!r} has no timestamp field")
         if fields["timestamp"][0] != np.dtype("<u8"):
             raise ULogError(f"timestamp of topic {name!r} is not a uint64_t")
-        return _NewTopic(msg_id, key, layout)
+        offset = fields["timestamp"][1] + MSG_ID_SIZE
+        return _NewTopic(msg_id, key, layout, offset)
 
     def _store(self, kind: int, content: object, start: int) -> None:
         """Add the content of a good message to the log."""
@@ -404,6 +442,7 @@ class _Reader:
                         layout,
                         layout.min_size + MSG_ID_SIZE,
                         layout.dtype.itemsize + MSG_ID_SIZE,
+                        content.timestamp_offset,
                     )
                 self.names_by_id[msg_id] = key
                 self.topics_by_id[msg_id] = topic
@@ -414,7 +453,10 @@ class _Reader:
                 if self.in_definitions:
                     self._set(self.parameters, name, value, "parameter", start)
                 else:
-                    self.changed_parameters.append(ParameterChange(name, value))
+                    self.waiting_changes.append(len(self.changed_parameters))
+                    self.changed_parameters.append(
+                        ParameterChange(name, value, not_before=self._last_time())
+                    )
             case MultiInfo(is_continued=is_continued, item=item):
                 self._store_multi_info(is_continued, item, start)
             case DefaultParameter(item=item):
@@ -423,8 +465,10 @@ class _Reader:
                     self.system_defaults[item.name] = value
                 if content.is_configuration:
                     self.configuration_defaults[item.name] = value
-            case LogText():
+            case LogText(timestamp=timestamp):
                 self.texts.append(content)
+                self.last_text = (timestamp, start)
+                self._close_changes(timestamp)
             case int() if kind == ord("O"):
                 self.dropouts.append(content)
             case int():
@@ -432,6 +476,26 @@ class _Reader:
                     self.warnings.add(
                         f"unsubscription of msg_id {content} has no subscription", start
                     )
+
+    def _data_time(self, topic: _Topic, begin: int) -> int:
+        """Read the timestamp of one data message."""
+        time: int = TIMESTAMP.unpack_from(self.data, begin + topic.timestamp_offset)[0]
+        return time
+
+    def _last_time(self) -> int | None:
+        """Return the time of the last message that has one."""
+        if self.last_text and (
+            not self.last_data or self.last_text[1] > self.last_data[1]
+        ):
+            return self.last_text[0]
+        return self._data_time(*self.last_data) if self.last_data else None
+
+    def _close_changes(self, time: int) -> None:
+        """Give the waiting parameter changes the time of the next message."""
+        for index in self.waiting_changes:
+            change = self.changed_parameters[index]
+            self.changed_parameters[index] = change._replace(not_after=time)
+        self.waiting_changes.clear()
 
     def _set[T](
         self, target: dict[str, T], name: str, value: T, label: str, start: int

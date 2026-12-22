@@ -22,11 +22,19 @@ class TopicKey(NamedTuple):
 class ParameterChange(NamedTuple):
     """A parameter that was set after the start of logging.
 
-    ULog stores no time for it. The list keeps the order of the file.
+    ULog stores no time for a parameter change, so the time here is approximate.
+    The two limits come from the messages around the change in the file. Data
+    messages and text messages have a time. The writer can store messages later
+    than they happened, so the real time can be outside of these limits. For the
+    same reason, not_before can be larger than not_after.
     """
 
     name: str
     value: Scalar
+    not_before: int | None = None
+    """Time of the last message with a time before the change, in microseconds."""
+    not_after: int | None = None
+    """Time of the first message with a time after the change, in microseconds."""
 
 
 class LogText(NamedTuple):

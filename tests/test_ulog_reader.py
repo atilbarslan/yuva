@@ -157,6 +157,11 @@ def test_late_flag_bits_are_skipped() -> None:
     ]
 
 
+@pytest.mark.parametrize("version", [0, 1, 2])
+def test_known_versions_give_no_warning(version: int) -> None:
+    assert parse_ulog(header(version=version) + CPU).warnings == []
+
+
 def test_unknown_version_is_read_with_a_warning() -> None:
     log = parse_ulog(header(version=9) + CPU)
 
