@@ -144,7 +144,7 @@ These decisions were made in M0. Later milestones will add more.
 | Decision | Reason | Trade-off |
 |---|---|---|
 | License: BSD-3-Clause | It allows commercial use. PX4 and pyulog use the same type of license | Others may use the code in closed products |
-| Language: Python 3.12 | pyulog is also a Python package. Our tests can compare the two readers directly | Python can be slow on large files. The speed is not measured yet |
+| Language: Python 3.12 | The analysis needs signal processing. Examples are filters and the FFT, which shows the frequencies in a signal. NumPy and SciPy already provide these tools, so we do not have to write them. They will be added when the analysis needs them. Python also lets our tests compare our reader directly with pyulog | Python can be slow on large files. The speed is not measured yet |
 | Fault detection with rules and physics, not machine learning | Each alarm has a physical reason that a user can check. No training data is needed | Each fault type needs its own rule. A fault without a rule will not be found |
 | `pyproject.toml` names the folders that go into the source package | A private local file cannot enter the package from the top folder | A new top folder must be added to the list by hand |
 
