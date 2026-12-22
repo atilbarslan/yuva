@@ -30,3 +30,7 @@ jobs:
         run: mypy
       - name: Test
         run: pytest
+      - name: Style check
+        run: python scripts/check_style.py
+      - name: Source package check
+        run: python scripts/check_sdist.py

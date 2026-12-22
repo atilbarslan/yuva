@@ -29,5 +29,6 @@ data/
 *.[tT][lL][oO][gG]
 *.[lL][oO][gG]
 
-# Our own small test logs are allowed. Keep this rule last.
+# Our own small test logs are allowed. Keep these two rules last.
 !tests/fixtures/**
+tests/fixtures/**/.DS_Store
