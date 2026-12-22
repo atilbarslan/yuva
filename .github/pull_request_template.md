@@ -22,9 +22,9 @@ Which tests were added. The results with real numbers.
 
 Which README sections were updated. Which development log entry was added.
 
-## Questions for the lead
+## Decisions
 
-Decisions the lead needs to make.
+Decisions the lead made for this step. Write them as facts. Never put open questions here.
 
 ## Review
 

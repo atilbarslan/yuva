@@ -32,3 +32,5 @@ RflyMAD asks users to cite its paper:
 - Title: "RflyMAD: A dataset for multicopter fault detection and health assessment"
 - Authors: Le et al.
 - Journal: The International Journal of Robotics Research
+- Year: 2025
+- DOI: [10.1177/02783649241305153](https://doi.org/10.1177/02783649241305153)

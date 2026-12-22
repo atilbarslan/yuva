@@ -131,21 +131,44 @@ Done: this README, `CONTRIBUTING.md`, `docs/DATA.md`, a check for the writing st
 | The package check needs the build backend, which is not a development tool in this project | The script reads the backend from `pyproject.toml` and installs it into a temporary folder. It needs a network connection, so it is a CI step and not a pytest test |
 | `CONTRIBUTING.md` must list the banned words, but the style check does not allow them | The words are written as inline code. The style check skips code |
 | A comma and the word after it can be on two lines. A search line by line misses this | The style check searches the whole text. A blank line ends the search |
+| The review found four sections that were empty although their content was ready | Sections 12, 13, 14 and 17 are filled now |
+| The pull request template mixed open questions with decisions | The template now records only decisions |
 | Our own text had one sentence with 26 words | The style check listed it as a warning. We split it into a list |
 
 Still open: the style check cannot see commit messages, pull requests or error messages. These need a check by hand.
 
 ## 12. Decisions and trade-offs
 
-Not written yet. This section will be filled in at milestone M1.
+These decisions were made in M0. Later milestones will add more.
+
+| Decision | Reason | Trade-off |
+|---|---|---|
+| License: BSD-3-Clause | It allows commercial use. PX4 and pyulog use the same type of license | Others may use the code in closed products |
+| Language: Python 3.12 | pyulog is also a Python package. Our tests can compare the two readers directly | Python can be slow on large files. The speed is not measured yet |
+| Fault detection with rules and physics, not machine learning | Each alarm has a physical reason that a user can check. No training data is needed | Each fault type needs its own rule. A fault without a rule will not be found |
+| `pyproject.toml` names the folders that go into the source package | A private local file cannot enter the package from the top folder | A new top folder must be added to the list by hand |
 
 ## 13. Known issues
 
-Not written yet. This section will be filled in at milestone M1.
+These problems are open at the end of M0.
+
+| Issue | What to do for now |
+|---|---|
+| `tests/fixtures/` accepts every type of log. A log that belongs to another person could be added by mistake | Reviewers check each new file in that folder |
+| The style check cannot see commit messages, pull requests or error messages | Check these texts by hand |
+| A file that git does not track can still enter a local build if it is in `src/yuva/`, `tests/` or `scripts/` | Run `python scripts/check_sdist.py` before you share a package. It reports such files |
+| Windows is not tested | Use macOS or Linux |
 
 ## 14. Data sources and credits
 
-Not written yet. This section will be filled in at milestone M1.
+No external data is used yet. [docs/DATA.md](docs/DATA.md) lists the planned sources with their licenses and the rules for using them.
+
+| Source | Credit | License |
+|---|---|---|
+| [PX4 documentation](https://docs.px4.io/main/en/) | PX4 project | CC BY 4.0 |
+| [ArduPilot wiki](https://ardupilot.org/dev/) | ArduPilot Dev Team | CC BY-SA 3.0 |
+| [PX4 Flight Review](https://logs.px4.io) public logs | PX4 project and the pilots who shared their logs | CC-BY |
+| [RflyMAD](https://doi.org/10.1177/02783649241305153) dataset | Le et al. (2025), Reliable Flight Control Group, Beihang University | Non-commercial use only |
 
 ## 15. How this was built
 
@@ -171,4 +194,6 @@ pytest
 
 ## 17. License and citation
 
-Not written yet. This section will be filled in at milestone M6.
+YUVA uses the BSD-3-Clause license. The full text is in [LICENSE](LICENSE).
+
+Citation details are not written yet. They will be added at milestone M6.
