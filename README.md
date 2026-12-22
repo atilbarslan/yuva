@@ -432,7 +432,6 @@ These decisions were made in M0 and M1. Later milestones will add more.
 | NumPy is the first runtime dependency | It stores large arrays and reads binary data quickly | The package is larger |
 | NumPy must be version 2 or newer | We test only with NumPy 2. We did not check if older versions work | Users with NumPy 1 must update it |
 | The reader sets `bool` bytes other than 0 and 1 to 1 and adds a warning | The analysis can rely on 0 and 1. The value stays true | The original byte is lost |
-| The style check also bans the word families of `holistic`, `meticulous` and `streamline`. Words such as ensure, crucial and rigorous stay allowed | The first group is mostly marketing language. The second group has normal uses | Reviewers must check how the allowed words are used |
 | pyulog and hypothesis are only for development | Users do not have to install them | None known |
 | The reader loads the whole file into memory | The code is simpler | A very large log needs a lot of memory |
 | The reader sorts the records of a topic by time | The analysis can rely on the order | The original order in the file is lost |
