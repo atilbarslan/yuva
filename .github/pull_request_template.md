@@ -25,8 +25,3 @@ Which README sections were updated. Which development log entry was added.
 ## Decisions
 
 Decisions the lead made for this step. Write them as facts. Never put open questions here.
-
-## Review
-
-- [ ] Reviewer verdict (approved or changes needed)
-- [ ] Lead approval

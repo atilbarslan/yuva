@@ -1,65 +1,84 @@
-"""Read a ULog file into NumPy arrays."""
+"""Read a ULog file.
+
+The reader does not trust the file. It checks each message before it uses it. A
+wrong message is skipped with a warning. If the reader loses its place in the
+file, it searches for the next synchronization message.
+"""
 
 import struct
-from collections.abc import Iterator
-from dataclasses import dataclass
+from collections.abc import Callable, Iterable
+from dataclasses import dataclass, field
 from itertools import pairwise
 from os import PathLike
 from pathlib import Path
 from typing import NamedTuple
 
 import numpy as np
-from numpy.typing import NDArray
 
 from yuva.ulog.errors import ULogError
-from yuva.ulog.formats import Format, Layout, build_layouts, parse_format
+from yuva.ulog.formats import (
+    Format,
+    Layout,
+    build_layouts,
+    check_circles,
+    parse_format,
+)
+from yuva.ulog.log import (
+    LogText,
+    ParameterChange,
+    Records,
+    Scalar,
+    TopicKey,
+    ULog,
+    Value,
+)
+from yuva.ulog.messages import (
+    SYNC_MAGIC,
+    DefaultParameter,
+    KeyValue,
+    MultiInfo,
+    decode_scalar,
+    decode_values,
+    parse_default_parameter,
+    parse_dropout,
+    parse_info,
+    parse_multi_info,
+    parse_parameter,
+    parse_subscription,
+    parse_sync,
+    parse_tagged_text,
+    parse_text,
+    parse_unsubscription,
+)
 
 # Spec section "Header Section": file magic, version and start time.
 MAGIC = b"ULog\x01\x12\x35"
 HEADER = struct.Struct("<7sBQ")
+# The specification describes the changes up to version 2.
+KNOWN_VERSIONS = (1, 2)
 # Spec section "Definition & Data Section Message Header": size and type.
 MESSAGE_HEADER = struct.Struct("<HB")
 # Spec section "'B': Flag Bits Message".
 FLAG_BITS = struct.Struct("<8s8s3Q")
 DATA_APPENDED = 0x01
-# Spec section "'A': Subscription Message": multi_id and msg_id.
-SUBSCRIPTION = struct.Struct("<BH")
-# Spec section "'D': Logged Data Message": msg_id.
-DATA_HEADER = struct.Struct("<H")
+# A complete synchronization message with its header.
+SYNC_MESSAGE = MESSAGE_HEADER.pack(len(SYNC_MAGIC), ord("S")) + SYNC_MAGIC
 
-Records = NDArray[np.void]
+DATA = ord("D")
+MSG_ID_SIZE = 2
 
-
-class TopicKey(NamedTuple):
-    """The name of a message and the number of its instance."""
-
-    name: str
-    multi_id: int = 0
-
-
-class Message(NamedTuple):
-    """The type of a message and the place of its content in the file."""
-
-    type: int
-    start: int
-    end: int
-
-
-@dataclass(frozen=True)
-class ULog:
-    """The content of a ULog file.
-
-    Each topic is a structured array with one record per logged message. The
-    records are sorted by time. Nested formats are nested records. The arrays are
-    read only.
-    """
-
-    version: int
-    start_timestamp: int
-    """Start of logging in microseconds."""
-    appended_offsets: tuple[int, ...]
-    """Places in the file where data was appended later, for example after a crash."""
-    topics: dict[TopicKey, Records]
+PARSERS: dict[int, Callable[[bytes], object]] = {
+    ord("F"): parse_format,
+    ord("I"): parse_info,
+    ord("M"): parse_multi_info,
+    ord("P"): parse_parameter,
+    ord("Q"): parse_default_parameter,
+    ord("L"): parse_text,
+    ord("C"): parse_tagged_text,
+    ord("S"): parse_sync,
+    ord("O"): parse_dropout,
+    ord("R"): parse_unsubscription,
+}
 
 
 def read_ulog(path: str | PathLike[str]) -> ULog:
@@ -69,160 +88,391 @@ def read_ulog(path: str | PathLike[str]) -> ULog:
 
 def parse_ulog(data: bytes) -> ULog:
     """Read the content of a ULog file from memory."""
-    version, start_timestamp = _read_header(data)
-    start, offsets = _read_flag_bits(data)
+    return _Reader(data).read()
 
-    formats: dict[str, Format] = {}
-    keys: dict[int, TopicKey] = {}
-    payloads: dict[TopicKey, list[bytes]] = {}
-    # Two subscriptions with the same key share one list.
-    payloads_by_id: dict[int, list[bytes]] = {}
 
-    for kind, begin, end in _walk(data, start, offsets):
-        if kind == ord("D"):
-            if end - begin < DATA_HEADER.size:
-                raise ULogError(f"data message at byte {begin} is too short")
-            (msg_id,) = DATA_HEADER.unpack_from(data, begin)
-            target = payloads_by_id.get(msg_id)
-            if target is None:
-                raise ULogError(
-                    f"data message at byte {begin} uses msg_id {msg_id}, "
-                    "which has no subscription"
-                )
-            target.append(data[begin + DATA_HEADER.size : end])
-        elif kind == ord("F"):
-            fmt = parse_format(data[begin:end])
-            if formats.setdefault(fmt.name, fmt) != fmt:
-                raise ULogError(f"format {fmt.name!r} has two different definitions")
-        elif kind == ord("A"):
-            msg_id, key = _read_subscription(data, begin, end)
-            if keys.setdefault(msg_id, key) != key:
-                raise ULogError(f"msg_id {msg_id} is used by two subscriptions")
-            payloads_by_id[msg_id] = payloads.setdefault(key, [])
-        elif kind == ord("B"):
+@dataclass
+class _Topic:
+    """The layout of a topic and its logged bytes."""
+
+    key: TopicKey
+    layout: Layout
+    # The limits for the size of a data message, with the msg_id.
+    min_size: int
+    max_size: int
+    chunks: list[bytes] = field(default_factory=list)
+
+
+class _NewTopic(NamedTuple):
+    msg_id: int
+    key: TopicKey
+    layout: Layout
+
+
+class _Warnings:
+    """Collects warnings. Equal ones are counted and not repeated."""
+
+    def __init__(self) -> None:
+        self._found: dict[str, tuple[int, int | None]] = {}
+
+    def add(self, text: str, position: int | None = None) -> None:
+        count, first = self._found.get(text, (0, position))
+        self._found[text] = (count + 1, first)
+
+    def lines(self) -> list[str]:
+        lines = []
+        for text, (count, first) in self._found.items():
+            place = "" if first is None else f"at byte {first}"
+            if count > 1:
+                place = f"{count} times, first {place}" if place else f"{count} times"
+            lines.append(f"{text} ({place})" if place else text)
+        return lines
+
+
+class _Reader:
+    """Goes through the file once and collects its content."""
+
+    def __init__(self, data: bytes) -> None:
+        self.data = data
+        self.warnings = _Warnings()
+        self.formats: dict[str, Format] = {}
+        self.topics: dict[TopicKey, _Topic] = {}
+        self.names_by_id: dict[int, TopicKey] = {}
+        # Only topics with an active subscription are in this table.
+        self.topics_by_id: dict[int, _Topic] = {}
+        self.info: dict[str, Value] = {}
+        self.multi_info: dict[str, list[list[KeyValue]]] = {}
+        self.parameters: dict[str, Scalar] = {}
+        self.changed_parameters: list[ParameterChange] = []
+        self.system_defaults: dict[str, Scalar] = {}
+        self.configuration_defaults: dict[str, Scalar] = {}
+        self.texts: list[LogText] = []
+        self.dropouts: list[int] = []
+        # The definitions end at the first subscription or text message.
+        self.in_definitions = True
+        # All messages before this place were already checked by _leads_to_message.
+        self.trusted_until = 0
+
+    def read(self) -> ULog:
+        version, start_timestamp = self._read_header()
+        start, offsets = self._read_flag_bits()
+
+        # The log can stop in the middle of a message before appended data. For
+        # this reason, each part is read on its own.
+        size = len(self.data)
+        for begin, end in pairwise((start, *offsets, size)):
+            if begin > size:
+                self.warnings.add("file ends before its appended data")
+            self._read_part(begin, min(end, size))
+
+        check_circles(self.formats)
+        return ULog(
+            version=version,
+            start_timestamp=start_timestamp,
+            appended_offsets=offsets,
+            topics={key: self._records(topic) for key, topic in self.topics.items()},
+            info=self.info,
+            multi_info={
+                name: [decode_values(parts) for parts in entries]
+                for name, entries in self.multi_info.items()
+            },
+            parameters=self.parameters,
+            changed_parameters=self.changed_parameters,
+            system_defaults=self.system_defaults,
+            configuration_defaults=self.configuration_defaults,
+            texts=self.texts,
+            dropouts=self.dropouts,
+            warnings=self.warnings.lines(),
+        )
+
+    def _read_header(self) -> tuple[int, int]:
+        """Read the version and the start time."""
+        if not self.data.startswith(MAGIC):
+            raise ULogError("not a ULog file: the first 7 bytes are wrong")
+        if len(self.data) < HEADER.size:
             raise ULogError(
-                f"flag bits message at byte {begin} is not the first message"
+                f"file ends inside the header: it has only {len(self.data)} bytes"
             )
-        # Other message types are skipped.
+        _, version, start_timestamp = HEADER.unpack_from(self.data)
+        if version not in KNOWN_VERSIONS:
+            self.warnings.add(f"file has unknown format version {version}")
+        return version, start_timestamp
 
-    for key in payloads:
-        if key.name not in formats:
-            raise ULogError(f"subscription to {key.name!r} has no format")
-    layouts = build_layouts(formats, {key.name for key in payloads})
-    topics = {
-        key: _build_records(key, layouts[key.name], chunks)
-        for key, chunks in payloads.items()
-    }
-    return ULog(version, start_timestamp, offsets, topics)
+    def _read_flag_bits(self) -> tuple[int, tuple[int, ...]]:
+        """Read the flag bits if the file has them.
 
+        Return the place of the next message and the offsets of appended data.
+        Files of version 1 can have no flag bits.
+        """
+        start = HEADER.size
+        begin = start + MESSAGE_HEADER.size
+        if len(self.data) < begin:
+            return start, ()
+        size, kind = MESSAGE_HEADER.unpack_from(self.data, start)
+        end = begin + size
+        if kind != ord("B") or end > len(self.data):
+            return start, ()
+        if size < FLAG_BITS.size:
+            raise ULogError(
+                f"flag bits message has {size} bytes, but it needs {FLAG_BITS.size}"
+            )
 
-def _read_header(data: bytes) -> tuple[int, int]:
-    """Read the version and the start time."""
-    if not data.startswith(MAGIC):
-        raise ULogError("not a ULog file: the first 7 bytes are wrong")
-    if len(data) < HEADER.size:
-        raise ULogError(f"file ends inside the header: it has only {len(data)} bytes")
-    _, version, start_timestamp = HEADER.unpack_from(data)
-    return version, start_timestamp
+        # Unknown compat flags are safe to ignore. So are extra bytes at the end.
+        _, incompat_flags, *offsets = FLAG_BITS.unpack_from(self.data, begin)
+        unknown = [
+            f"incompat_flags[{index}] bit {bit}"
+            for index, value in enumerate(incompat_flags)
+            for bit in range(8)
+            if value >> bit & 1 and (index, 1 << bit) != (0, DATA_APPENDED)
+        ]
+        if unknown:
+            raise ULogError(
+                "log uses features that this reader does not know: "
+                + ", ".join(unknown)
+            )
 
+        if not incompat_flags[0] & DATA_APPENDED:
+            return end, ()
+        used = tuple(offset for offset in offsets if offset)
+        if not used:
+            raise ULogError("log should have appended data, but all offsets are zero")
+        if any(later <= earlier for earlier, later in pairwise((end - 1, *used))):
+            raise ULogError(f"offsets of appended data are not valid: {used}")
+        return end, used
 
-def _read_flag_bits(data: bytes) -> tuple[int, tuple[int, ...]]:
-    """Read the flag bits if the file has them.
+    def _read_part(self, position: int, part_end: int) -> None:
+        """Read all messages between two places in the file."""
+        data = self.data
+        unpack = MESSAGE_HEADER.unpack_from
+        header_size = MESSAGE_HEADER.size
+        topics_by_id = self.topics_by_id
 
-    Return the place of the next message and the offsets of appended data.
-    Files of version 1 have no flag bits.
-    """
-    start = HEADER.size
-    first = next(_messages(data, start, len(data)), None)
-    if first is None or first.type != ord("B"):
-        return start, ()
-    if first.end - first.start < FLAG_BITS.size:
-        raise ULogError(
-            f"flag bits message has {first.end - first.start} bytes, "
-            f"but it needs {FLAG_BITS.size}"
+        while position + header_size <= part_end:
+            size, kind = unpack(data, position)
+            begin = position + header_size
+            end = begin + size
+
+            # Most messages are data messages, so they have a short way.
+            if kind == DATA and size >= MSG_ID_SIZE and end <= part_end:
+                topic = topics_by_id.get(data[begin] | data[begin + 1] << 8)
+                if topic and topic.min_size <= size <= topic.max_size:
+                    topic.chunks.append(data[begin + MSG_ID_SIZE : end])
+                    position = end
+                    continue
+
+            position = self._read_other(kind, position, end, part_end)
+
+        if position < part_end:
+            self._drop_end(position, part_end)
+
+    def _read_other(self, kind: int, start: int, end: int, part_end: int) -> int:
+        """Read one message that is not plain data. Return the next position."""
+        if end > part_end:
+            return self._find_sync(start, part_end)
+        # A wrong size can hide good messages inside this one. A synchronization
+        # message that starts in here shows this.
+        limit = min(end + len(SYNC_MESSAGE) - 1, part_end)
+        sync = self.data.find(SYNC_MESSAGE, start + 1, limit)
+        if sync >= 0:
+            return self._skip_to(sync, start)
+        try:
+            content = self._parse(kind, start + MESSAGE_HEADER.size, end)
+        except ULogError as error:
+            if not self._leads_to_message(end, part_end):
+                return self._find_sync(start, part_end)
+            self.warnings.add(f"message was skipped: {error}", start)
+            return end
+
+        self._store(kind, content, start)
+        return end
+
+    def _find_sync(self, start: int, part_end: int) -> int:
+        """Search for the next synchronization message after a damaged place."""
+        sync = self.data.find(SYNC_MESSAGE, start + 1, part_end)
+        if sync >= 0:
+            return self._skip_to(sync, start)
+        size, _ = MESSAGE_HEADER.unpack_from(self.data, start)
+        if start + MESSAGE_HEADER.size + size > part_end:
+            self._drop_end(start, part_end)
+        else:
+            self.warnings.add(
+                f"file is damaged and has no later synchronization message: "
+                f"{part_end - start} bytes were skipped",
+                start,
+            )
+        return part_end
+
+    def _drop_end(self, start: int, part_end: int) -> None:
+        self.warnings.add(
+            f"unfinished message at the end was dropped: {part_end - start} bytes",
+            start,
         )
 
-    # Unknown compat flags are safe to ignore. So are extra bytes at the end.
-    _, incompat_flags, *offsets = FLAG_BITS.unpack_from(data, first.start)
-    unknown = [
-        f"incompat_flags[{index}] bit {bit}"
-        for index, value in enumerate(incompat_flags)
-        for bit in range(8)
-        if value >> bit & 1 and (index, 1 << bit) != (0, DATA_APPENDED)
-    ]
-    if unknown:
-        raise ULogError(
-            "log uses features that this reader does not know: " + ", ".join(unknown)
-        )
+    def _skip_to(self, sync: int, start: int) -> int:
+        self.warnings.add(f"file is damaged: {sync - start} bytes were skipped", start)
+        return sync
 
-    if not incompat_flags[0] & DATA_APPENDED:
-        return first.end, ()
-    used = tuple(offset for offset in offsets if offset)
-    if not used:
-        raise ULogError("log should have appended data, but all offsets are zero")
-    if any(later <= earlier for earlier, later in pairwise((first.end - 1, *used))):
-        raise ULogError(f"offsets of appended data are not valid: {used}")
-    return first.end, used
+    def _leads_to_message(self, position: int, part_end: int) -> bool:
+        """Check if a good message or the end of the part follows.
 
+        The reader uses this to decide if it is still at the right place. Several
+        unknown messages can follow each other, so it looks behind them.
+        """
+        start = position
+        while position > self.trusted_until and position != part_end:
+            begin = position + MESSAGE_HEADER.size
+            if begin > part_end:
+                return False
+            size, kind = MESSAGE_HEADER.unpack_from(self.data, position)
+            if begin + size > part_end:
+                return False
+            try:
+                self._parse(kind, begin, begin + size)
+            except ULogError:
+                position = begin + size
+            else:
+                break
+        if position > start:
+            self.trusted_until = max(self.trusted_until, position)
+        return True
 
-def _walk(data: bytes, start: int, offsets: tuple[int, ...]) -> Iterator[Message]:
-    """Yield all messages, including the ones in appended data.
+    def _parse(self, kind: int, begin: int, end: int) -> object:
+        """Parse one message without a change to the collected content."""
+        if kind == DATA:
+            self._check_data(begin, end)
+            return None
+        payload = self.data[begin:end]
+        if kind == ord("A"):
+            return self._parse_new_topic(payload)
+        if kind == ord("B"):
+            raise ULogError("flag bits are not the first message")
+        parser = PARSERS.get(kind)
+        if parser is None:
+            raise ULogError(f"unknown message type {chr(kind)!r}")
+        return parser(payload)
 
-    The log can stop in the middle of a message before each offset. For this
-    reason, each part is read on its own.
-    """
-    size = len(data)
-    for begin, end in pairwise((start, *offsets, size)):
-        yield from _messages(data, begin, min(end, size))
+    def _check_data(self, begin: int, end: int) -> None:
+        """Raise an error if a data message fits no topic."""
+        size = end - begin
+        if size < MSG_ID_SIZE:
+            raise ULogError("data message is too short")
+        msg_id = self.data[begin] | self.data[begin + 1] << 8
+        topic = self.topics_by_id.get(msg_id)
+        if topic is None:
+            raise ULogError(f"data for msg_id {msg_id} has no active subscription")
+        if not topic.min_size <= size <= topic.max_size:
+            raise ULogError(
+                f"data of topic {topic.key.name!r} has {size - MSG_ID_SIZE} bytes, "
+                f"but its format needs {topic.layout.min_size} to "
+                f"{topic.layout.dtype.itemsize}"
+            )
 
+    def _parse_new_topic(self, payload: bytes) -> _NewTopic:
+        multi_id, msg_id, name = parse_subscription(payload)
+        key = TopicKey(name, multi_id)
+        if self.names_by_id.get(msg_id, key) != key:
+            raise ULogError(f"msg_id {msg_id} is used by two subscriptions")
+        if name not in self.formats:
+            raise ULogError(f"subscription to {name!r} has no format")
+        if key in self.topics:
+            return _NewTopic(msg_id, key, self.topics[key].layout)
 
-def _messages(data: bytes, start: int, end: int) -> Iterator[Message]:
-    """Yield the messages between two places. Drop an unfinished last message."""
-    header_size = MESSAGE_HEADER.size
-    unpack = MESSAGE_HEADER.unpack_from
-    while start + header_size <= end:
-        size, kind = unpack(data, start)
-        start += header_size
-        if start + size > end:
+        layout = build_layouts(self.formats, [name])[name]
+        fields = layout.dtype.fields
+        if not fields or "timestamp" not in fields:
+            raise ULogError(f"topic {name!r} has no timestamp field")
+        if fields["timestamp"][0] != np.dtype("<u8"):
+            raise ULogError(f"timestamp of topic {name!r} is not a uint64_t")
+        return _NewTopic(msg_id, key, layout)
+
+    def _store(self, kind: int, content: object, start: int) -> None:
+        """Add the content of a good message to the log."""
+        if kind in (ord("A"), ord("L"), ord("C")):
+            self.in_definitions = False
+
+        match content:
+            case Format(name=name):
+                if self.formats.setdefault(name, content) != content:
+                    self.warnings.add(
+                        f"second definition of format {name!r} was ignored", start
+                    )
+            case _NewTopic(msg_id=msg_id, key=key, layout=layout):
+                topic = self.topics.get(key)
+                if topic is None:
+                    topic = self.topics[key] = _Topic(
+                        key,
+                        layout,
+                        layout.min_size + MSG_ID_SIZE,
+                        layout.dtype.itemsize + MSG_ID_SIZE,
+                    )
+                self.names_by_id[msg_id] = key
+                self.topics_by_id[msg_id] = topic
+            case KeyValue(name=name) if kind == ord("I"):
+                self._set(self.info, name, decode_values([content]), "info", start)
+            case KeyValue(name=name):
+                value = decode_scalar(content)
+                if self.in_definitions:
+                    self._set(self.parameters, name, value, "parameter", start)
+                else:
+                    self.changed_parameters.append(ParameterChange(name, value))
+            case MultiInfo(is_continued=is_continued, item=item):
+                self._store_multi_info(is_continued, item, start)
+            case DefaultParameter(item=item):
+                value = decode_scalar(item)
+                if content.is_system:
+                    self.system_defaults[item.name] = value
+                if content.is_configuration:
+                    self.configuration_defaults[item.name] = value
+            case LogText():
+                self.texts.append(content)
+            case int() if kind == ord("O"):
+                self.dropouts.append(content)
+            case int():
+                if self.topics_by_id.pop(content, None) is None:
+                    self.warnings.add(
+                        f"unsubscription of msg_id {content} has no subscription", start
+                    )
+
+    def _set[T](
+        self, target: dict[str, T], name: str, value: T, label: str, start: int
+    ) -> None:
+        """Store a value. A name should be there only once."""
+        # The text form is equal for two NaN values.
+        if name in target and repr(target[name]) != repr(value):
+            self.warnings.add(
+                f"{label} {name!r} has two values, the last one is used", start
+            )
+        target[name] = value
+
+    def _store_multi_info(self, is_continued: bool, item: KeyValue, start: int) -> None:
+        entries = self.multi_info.setdefault(item.name, [])
+        if is_continued and entries and entries[-1][0].type == item.type:
+            entries[-1].append(item)
             return
-        yield Message(kind, start, start + size)
-        start += size
-
-
-def _read_subscription(data: bytes, begin: int, end: int) -> tuple[int, TopicKey]:
-    """Read the msg_id and the topic of a subscription."""
-    if end - begin <= SUBSCRIPTION.size:
-        raise ULogError(f"subscription message at byte {begin} is too short")
-    multi_id, msg_id = SUBSCRIPTION.unpack_from(data, begin)
-    name = data[begin + SUBSCRIPTION.size : end]
-    try:
-        return msg_id, TopicKey(name.decode("ascii"), multi_id)
-    except UnicodeDecodeError as error:
-        raise ULogError(f"subscription name is not ASCII text: {name!r}") from error
-
-
-def _build_records(key: TopicKey, layout: Layout, chunks: list[bytes]) -> Records:
-    """Turn the logged bytes of one topic into a sorted array."""
-    dtype = layout.dtype
-    timestamp = dtype.fields and dtype.fields.get("timestamp")
-    if not timestamp or timestamp[0] != np.dtype("<u8"):
-        raise ULogError(f"topic {key.name!r} has no uint64_t timestamp field")
-
-    sizes = set(map(len, chunks))
-    for size in sizes:
-        if not layout.min_size <= size <= dtype.itemsize:
-            raise ULogError(
-                f"topic {key.name!r} has a data message with {size} bytes, "
-                f"but its format needs {layout.min_size} to {dtype.itemsize}"
+        if is_continued:
+            self.warnings.add(
+                f"multi information {item.name!r} continues an entry that is missing",
+                start,
             )
-    if sizes - {dtype.itemsize}:
-        # The writer left out the padding at the end.
-        chunks = [chunk.ljust(dtype.itemsize, b"\0") for chunk in chunks]
+        entries.append([item])
 
-    records: Records = np.frombuffer(b"".join(chunks), dtype=dtype)
-    times = records["timestamp"]
-    if np.any(times[1:] < times[:-1]):
-        # A stable sort keeps the file order of records with the same time.
-        records = records[np.argsort(times, kind="stable")]
-        records.flags.writeable = False
-    return records
+    def _records(self, topic: _Topic) -> Records:
+        """Turn the logged bytes of one topic into a sorted array."""
+        dtype = topic.layout.dtype
+        chunks: Iterable[bytes] = topic.chunks
+        if set(map(len, topic.chunks)) - {dtype.itemsize}:
+            # The writer left out the padding at the end.
+            chunks = [chunk.ljust(dtype.itemsize, b"\0") for chunk in topic.chunks]
+
+        records: Records = np.frombuffer(b"".join(chunks), dtype=dtype)
+        times = records["timestamp"]
+        if np.any(times[1:] < times[:-1]):
+            name, multi_id = topic.key
+            self.warnings.add(
+                f"records of topic {name!r} ({multi_id}) were not in time order, "
+                "so they were sorted"
+            )
+            # A stable sort keeps the file order of records with the same time.
+            records = records[np.argsort(times, kind="stable")]
+            records.flags.writeable = False
+        return records

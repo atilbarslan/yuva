@@ -5,6 +5,15 @@ https://docs.px4.io/main/en/dev_log/ulog_file_format.html
 """
 
 from yuva.ulog.errors import ULogError
-from yuva.ulog.reader import TopicKey, ULog, parse_ulog, read_ulog
+from yuva.ulog.log import LogText, ParameterChange, TopicKey, ULog
+from yuva.ulog.reader import parse_ulog, read_ulog
 
-__all__ = ["TopicKey", "ULog", "ULogError", "parse_ulog", "read_ulog"]
+__all__ = [
+    "LogText",
+    "ParameterChange",
+    "TopicKey",
+    "ULog",
+    "ULogError",
+    "parse_ulog",
+    "read_ulog",
+]

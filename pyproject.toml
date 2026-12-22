@@ -15,6 +15,7 @@ dependencies = ["numpy>=2"]
 
 [project.optional-dependencies]
 dev = [
+    "hypothesis==6.*",
     "mypy==2.5.*",
     "pytest==9.*",
     "ruff==0.17.*",
