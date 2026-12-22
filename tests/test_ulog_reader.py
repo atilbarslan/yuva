@@ -9,11 +9,15 @@ from ulog_builder import (
     FIXTURES,
     basic_file,
     data,
+    default_parameter,
     flag_bits,
     fmt,
     header,
+    info,
     message,
+    multi_info,
     subscribe,
+    text,
 )
 
 from yuva.ulog import TopicKey, ULogError, parse_ulog, read_ulog
@@ -70,6 +74,9 @@ def test_appended_file_drops_only_the_unfinished_message() -> None:
     assert topic["timestamp"].tolist() == [1000, 4000]
     assert topic["load"].tolist() == [0.25, 0.5]
     assert len(log.appended_offsets) == 1
+    assert log.warnings == [
+        "unfinished message at the end was dropped: 12 bytes (at byte 122)"
+    ]
 
 
 def test_file_written_byte_by_byte() -> None:
@@ -142,9 +149,18 @@ def test_short_flag_bits_are_refused() -> None:
         parse_ulog(header() + message("B", bytes(39)))
 
 
-def test_late_flag_bits_are_refused() -> None:
-    with pytest.raises(ULogError, match="not the first message"):
-        parse_ulog(header() + CPU + flag_bits())
+def test_late_flag_bits_are_skipped() -> None:
+    log = parse_ulog(header() + CPU + flag_bits())
+
+    assert log.warnings == [
+        "message was skipped: flag bits are not the first message (at byte 53)"
+    ]
+
+
+def test_unknown_version_is_read_with_a_warning() -> None:
+    log = parse_ulog(header(version=9) + CPU)
+
+    assert log.warnings == ["file has unknown format version 9"]
 
 
 # Appended data
@@ -224,6 +240,9 @@ def test_records_are_sorted_by_time_and_ties_keep_the_file_order() -> None:
     assert topic["timestamp"].tolist() == [10, 20, 30, 30]
     assert topic["load"].tolist() == [2.0, 4.0, 1.0, 3.0]
     assert not topic.flags.writeable
+    assert log.warnings == [
+        "records of topic 'cpu' (0) were not in time order, so they were sorted"
+    ]
 
 
 def test_topic_without_data_is_empty() -> None:
@@ -240,34 +259,77 @@ def test_new_msg_id_for_the_same_topic_continues_it() -> None:
     assert times(log_bytes) == [1, 2]
 
 
-def test_unknown_message_types_are_skipped() -> None:
-    log_bytes = header() + CPU + message("z", b"new") + subscribe("cpu")
-
-    assert times(log_bytes + message("z", b"") + data(0, "Qf", 1, 0.0)) == [1]
+GOOD = subscribe("cpu") + data(0, "Qf", 5, 1.0)
 
 
 @pytest.mark.parametrize(
-    ("messages", "text"),
+    ("before", "wrong", "text"),
     [
-        (CPU + data(3, "Qf", 1, 0.0), "msg_id 3, which has no subscription"),
-        (CPU + message("D", b"\x00"), "data message at byte .* too short"),
-        (CPU + message("A", b"\x00\x00\x00"), "subscription .* too short"),
-        (CPU + subscribe("gps"), "'gps' has no format"),
-        (CPU + message("A", bytes(3) + b"\xff"), "not ASCII"),
-        (
-            CPU + fmt("b:uint64_t timestamp;") + subscribe("cpu") + subscribe("b"),
-            "msg_id 0 is used by two subscriptions",
-        ),
-        (CPU + subscribe("cpu") + data(0, "Q", 1), "8 bytes, .* needs 12 to 12"),
-        (CPU + subscribe("cpu") + data(0, "Qfb", 1, 0.0, 1), "13 bytes"),
-        (CPU + fmt("cpu:uint64_t timestamp;"), "two different definitions"),
-        (fmt("cpu:float load;") + subscribe("cpu"), "no uint64_t timestamp"),
-        (fmt("cpu:uint32_t timestamp;") + subscribe("cpu"), "no uint64_t timestamp"),
+        (b"", data(3, "Qf", 1, 0.0), "msg_id 3 has no active subscription"),
+        (b"", message("D", b"\x00"), "data message is too short"),
+        (b"", message("A", bytes(3)), "subscription is too short"),
+        (b"", message("A", bytes(3) + b"\xff"), "not ASCII"),
+        (b"", subscribe("gps", 1), "'gps' has no format"),
+        (fmt("b:float x;"), subscribe("b", 1), "'b' has no timestamp"),
+        (fmt("b:uint32_t timestamp;"), subscribe("b", 1), "not a uint64_t"),
+        (fmt("b:c x;"), subscribe("b", 1), "'b' uses unknown type 'c'"),
+        (GOOD + fmt("b:uint64_t timestamp;"), subscribe("b"), "two subscriptions"),
+        (GOOD, data(0, "Q", 1), "'cpu' has 8 bytes, but its format needs 12 to 12"),
+        (GOOD, data(0, "Qfb", 1, 0.0, 1), "'cpu' has 13 bytes"),
+        (b"", message("F", b"no colon"), "no valid message name"),
+        (b"", message("I", b""), "key is empty"),
+        (b"", message("I", b"\x09int8_t"), "key is not valid"),
+        (b"", info("esc x", b"1"), "key is not valid"),
+        (b"", info("int8_t x y", b"1"), "key is not valid"),
+        (b"", info("int32_t x", b"123"), "'x' has 3 bytes, but it needs 4"),
+        (b"", multi_info("char[1] x", b"1", continued=2), "wrong is_continued"),
+        (b"", info("double x", bytes(8), "P"), "not an int32_t or a float"),
+        (b"", info("float[1] x", bytes(4), "P"), "not an int32_t or a float"),
+        (b"", default_parameter(4, "float x", bytes(4)), "no known group"),
+        (b"", text("8", 1, b"hi"), "unknown level 56"),
+        (b"", message("L", b"6"), "text message is too short"),
+        (b"", message("C", b"6"), "tagged text message is too short"),
+        (b"", message("S", bytes(8)), "wrong content"),
+        (b"", message("O", b"1"), "dropout message has 1 bytes"),
+        (b"", message("R", b"123"), "unsubscription message has 3 bytes"),
+        (b"", message("z", b"new"), "unknown message type 'z'"),
     ],
 )
-def test_wrong_messages_are_refused(messages: bytes, text: str) -> None:
-    with pytest.raises(ULogError, match=text):
-        parse_ulog(header() + messages)
+def test_wrong_message_is_skipped_with_a_warning(
+    before: bytes, wrong: bytes, text: str
+) -> None:
+    start = header() + CPU + before
+    after = subscribe("cpu") + data(0, "Qf", 7, 1.0)
+
+    log = parse_ulog(start + wrong + after)
+
+    assert int(log.topics[TopicKey("cpu")]["timestamp"][-1]) == 7
+    (warning,) = log.warnings
+    assert text in warning
+    assert warning.endswith(f"(at byte {len(start)})")
+
+
+def test_equal_warnings_are_counted() -> None:
+    log = parse_ulog(header() + CPU + message("z", b"") * 3 + GOOD)
+
+    assert log.warnings == [
+        "message was skipped: unknown message type 'z' (3 times, first at byte 53)"
+    ]
+
+
+def test_second_definition_of_a_format_is_ignored() -> None:
+    log_bytes = header() + CPU + fmt("cpu:uint64_t timestamp;") + GOOD
+
+    assert times(log_bytes) == [5]
+    assert "second definition of format 'cpu'" in parse_ulog(log_bytes).warnings[0]
+
+
+@pytest.mark.parametrize("topic", [b"", subscribe("cpu"), subscribe("a")])
+def test_circular_formats_are_refused(topic: bytes) -> None:
+    circle = fmt("a:uint64_t timestamp;b x;") + fmt("b:a[4] y;")
+
+    with pytest.raises(ULogError, match="in a circle"):
+        parse_ulog(header() + CPU + circle + topic)
 
 
 def test_repeated_equal_format_is_fine() -> None:

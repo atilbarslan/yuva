@@ -3,7 +3,14 @@
 import pytest
 
 from yuva.ulog import ULogError
-from yuva.ulog.formats import MAX_NESTING, Field, Format, build_layouts, parse_format
+from yuva.ulog.formats import (
+    MAX_NESTING,
+    Field,
+    Format,
+    build_layouts,
+    check_circles,
+    parse_format,
+)
 
 
 def formats(*texts: str) -> dict[str, Format]:
@@ -76,9 +83,12 @@ def test_nested_padding_counts_for_the_outer_format() -> None:
     ],
 )
 def test_circular_formats_are_refused(texts: tuple[str, ...]) -> None:
-    """This also holds if no topic uses the formats."""
+    known = formats(*texts)
+
     with pytest.raises(ULogError, match="in a circle: .* -> "):
-        build_layouts(formats(*texts), [])
+        check_circles(known)
+    with pytest.raises(ULogError, match="in a circle: .* -> "):
+        build_layouts(known, ["a"])
 
 
 def test_unknown_nested_type_is_refused_only_if_it_is_needed() -> None:

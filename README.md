@@ -28,7 +28,7 @@ YUVA is a tool that will read drone flight logs and find faults in them. The goa
 
 In Turkish, "yuva" means nest and home.
 
-**Status:** early development. YUVA can read the sensor data in PX4 logs from Python code. It cannot find faults yet. The command line only has `yuva --version`.
+**Status:** early development. YUVA can read PX4 logs in the ULog format. The reader is tested only with small files that we made. It is not tested on real flight logs yet. YUVA cannot find faults yet.
 
 The work is split into milestones. The sections below refer to them by number.
 
@@ -69,8 +69,9 @@ A diagnosis can be wrong. For this reason, YUVA will be tested on flights with k
 |---|---|---|---|
 | Read logged topics into NumPy arrays | Works. Tested only with small files that we made | PX4 | ULog |
 | Read logs with data that was appended after a crash | Works. Tested only with small files that we made | PX4 | ULog |
-| Read parameters, text messages and dropouts | In progress | PX4 | ULog |
-| `yuva info` command | In progress | PX4 | ULog |
+| Read parameters, information, text messages and dropouts | Works. Tested only with small files that we made | PX4 | ULog |
+| Read damaged or unfinished logs as far as possible | Works. Tested only with small files that we made or damaged on purpose | PX4 | ULog |
+| `yuva info` shows what a log contains | Works. Tested only with small files that we made | PX4 | ULog |
 | Compare the reader with pyulog on real logs | Planned for M1 | PX4 | ULog |
 | Find faults | Planned for M3 | PX4 | ULog |
 | Read ArduPilot logs | Planned for M4 | ArduPilot | DataFlash |
@@ -86,6 +87,7 @@ for key, records in log.topics.items():
 
 accel = log.topics[TopicKey("sensor_accel", 0)]
 print(accel["timestamp"], accel["x"])
+print(log.parameters, log.texts, log.warnings)
 ```
 
 ## 5. What it cannot do
@@ -98,7 +100,57 @@ Not written yet. This section will be filled in at milestone M6.
 
 ## 7. Step by step user guide
 
-Not written yet. This section will be filled in at milestone M6.
+Only the `yuva info` command exists so far. The rest of this guide will be written at milestone M6.
+
+### Show what a log contains
+
+1. Get the source code and open its folder:
+
+   ```bash
+   git clone https://github.com/atilbarslan/yuva.git
+   cd yuva
+   ```
+
+2. Install YUVA. You need Python 3.12 or newer:
+
+   ```bash
+   python3.12 -m venv .venv
+   source .venv/bin/activate
+   python -m pip install .
+   ```
+
+3. Run the command with the path of a PX4 log. The file name ends with `.ulg`. This example uses a small test file from the repo:
+
+   ```bash
+   yuva info tests/fixtures/ulog/full.ulg
+   ```
+
+4. Read the result:
+
+   ```text
+   PX4 version:  v1.14.3 (release), git 7f65e01
+   Logged time:  2.5 s (0 min 2 s)
+   Parameters:   2
+   Dropouts:     2, 25 ms in total
+
+   Topics:       2
+     name     multi_id  samples  rate (Hz)
+     battery         0        1    unknown
+     cpu             0        3        0.8
+
+   Warnings:     0
+   ```
+
+| Line | Meaning |
+|---|---|
+| PX4 version | The version number and the git hash of the PX4 software. It is "unknown" if the log does not contain it |
+| Logged time | The time from the start of logging to the last record. Logging can start before takeoff, so this can be longer than the flight |
+| Parameters | The number of settings that the log stores at its start |
+| Dropouts | How often the drone could not write its log fast enough. The second number is the total duration of the lost data |
+| Topics | The recorded data. The rate is the mean number of records per second between the first and the last record |
+| Warnings | Problems in the file. The reader skipped or changed something at this place |
+
+The command returns the exit code 0 if it can read the file. This is also true if there are warnings. It returns 1 if the file is missing or is not a ULog file that YUVA can read.
 
 ## 8. How it works
 
@@ -109,21 +161,23 @@ ULog is a binary format. The file describes its own content, so a reader does no
 The reader works in these steps:
 
 1. It reads the header and the flag bits. The flag bits tell the reader if it can understand the file.
-2. It goes through the file from message to message. Each message starts with its size and its type.
+2. It goes through the file from message to message. Each message starts with its size and its type. The reader checks each message before it uses it.
 3. It collects the format messages. A format lists the fields of a topic and their types.
 4. It collects the logged bytes of each subscription. A subscription connects a topic to a short number, the `msg_id`.
-5. At the end, it turns each format into a NumPy data type. NumPy then reads all bytes of a topic in one step.
+5. It turns the format of each topic into a NumPy data type. At the end, NumPy reads all bytes of a topic in one step.
 6. It checks the time order. If records are out of order, it sorts them by time.
 
 | Section of the specification | Where in the code |
 |---|---|
 | Data types | `BASIC_TYPES` in `src/yuva/ulog/formats.py` |
 | Header Section | `_read_header` in `src/yuva/ulog/reader.py` |
-| Definition & Data Section Message Header | `_messages` in `src/yuva/ulog/reader.py` |
-| 'B': Flag Bits Message | `_read_flag_bits` and `_walk` in `src/yuva/ulog/reader.py` |
+| Definition & Data Section Message Header | `_read_part` in `src/yuva/ulog/reader.py` |
+| 'B': Flag Bits Message | `_read_flag_bits` and `read` in `src/yuva/ulog/reader.py` |
 | 'F': Format Message | `parse_format` and `build_layouts` in `src/yuva/ulog/formats.py` |
-| 'A': Subscription Message | `_read_subscription` in `src/yuva/ulog/reader.py` |
-| 'D': Logged Data Message | `parse_ulog` and `_build_records` in `src/yuva/ulog/reader.py` |
+| 'A': Subscription Message | `parse_subscription` in `src/yuva/ulog/messages.py`. `_parse_new_topic` in `src/yuva/ulog/reader.py` |
+| 'D': Logged Data Message | `_read_part` and `_records` in `src/yuva/ulog/reader.py` |
+| 'I', 'M', 'P', 'Q', 'L', 'C', 'S', 'O' and 'R' messages | One function each in `src/yuva/ulog/messages.py` |
+| Requirements for Parsers | `_read_other`, `_leads_to_message` and `_find_sync` in `src/yuva/ulog/reader.py` |
 
 Some details of the result:
 
@@ -133,6 +187,23 @@ Some details of the result:
 - A `char` array is a byte string. Zero bytes at its end are not shown.
 - A topic with a subscription but without data is an empty array.
 - The arrays are read only.
+- Parameters from the start of the log are in `log.parameters`. Later changes are in `log.changed_parameters`.
+- Split information entries are joined into one value.
+
+### Damaged files
+
+A log can be damaged or can end too early, for example after a crash. PX4 can write synchronization messages for this case. They have a fixed content, so a reader can search for them.
+
+| Problem in the file | What the reader does |
+|---|---|
+| A message has an unknown type or wrong content. Good messages follow it | It skips this message |
+| A message has a wrong size. The reader loses its place in the file | It continues at the next synchronization message |
+| The reader loses its place and there is no later synchronization message | It keeps all data before this place and skips the rest |
+| The file ends inside a message | It drops this message |
+| The format version is unknown | It reads the file |
+| The log uses unknown features that change the format. The flag bits show this | It refuses the file with an error |
+
+In all cases except the last one, `log.warnings` tells what was skipped and where. Equal warnings are counted and shown once.
 
 ## 9. Validation and results
 
@@ -158,11 +229,14 @@ These tools are used for development. They are not installed with the package.
 | Tool | Use | License |
 |---|---|---|
 | [pytest](https://pypi.org/project/pytest/) | Runs the tests | MIT |
+| [hypothesis](https://pypi.org/project/hypothesis/) | Creates random input for the tests | MPL-2.0 |
 | [ruff](https://pypi.org/project/ruff/) | Checks code style and format | MIT |
 | [mypy](https://pypi.org/project/mypy/) | Checks type hints | MIT |
 | [hatchling](https://pypi.org/project/hatchling/) | Builds the package | MIT |
 
 ## 11. Development log
+
+Each step was checked by an independent review before the lead merged it.
 
 ### M0: package, CI and documents
 
@@ -206,7 +280,20 @@ Done: header, flag bits, appended data, formats, subscriptions and logged data. 
 | A format can use another format that is defined later | The reader builds the data types after it has read the whole file |
 | A writer may leave out the padding at the end of a message | The reader accepts the shorter message and fills the gap with zeros. Padding inside a nested format must be there |
 | A damaged file could describe a huge or very deep format | A format can have at most 65535 bytes, because a message cannot be larger. It can have at most 100 levels. The specification has no limit for levels |
-| The helper that builds test files could have the same error as the reader | One test uses bytes that we wrote by hand. We also read the three test files with pyulog. All values were the same |
+| The helper that builds test files could have the same error as the reader | One test uses bytes that we wrote by hand. We also read the three test files with pyulog by hand. All values were the same. This check is not part of the test suite. Step 3 will turn it into a test |
+
+**Step 2: other messages, damaged files and the first command** ([pull request 4](https://github.com/atilbarslan/yuva/pull/4))
+
+Done: all message types of the specification, recovery after damage, warnings and the `yuva info` command. Tests with random damage use hypothesis.
+
+| Problem | Solution |
+|---|---|
+| A message with an unknown type can be a new feature or a sign of damage. The specification does not say how to tell them apart | The reader looks at the messages behind it. If a good message follows, it skips only the unknown one. If not, it searches for the next synchronization message |
+| Failed: the first version missed a synchronization message if a wrong size ended inside it. A test with random damage found this. One changed byte hid all later data | The search now also covers a synchronization message that starts inside the current message |
+| Failed: the second version still missed it if the wrong size ended exactly at the start of another message. The same test found this | The reader now searches inside every message that is not plain data |
+| A log with many unknown messages could make the reader check the same messages again and again | It remembers up to which place it has already checked. A test with 200,000 unknown messages covers this |
+| A text entry can be split in the middle of a character | The reader joins the bytes first and then turns them into text |
+| Parameter changes have no time in ULog | The reader keeps only their order. See section 13 |
 
 ## 12. Decisions and trade-offs
 
@@ -220,10 +307,11 @@ These decisions were made in M0 and M1. Later milestones will add more.
 | `pyproject.toml` names the folders that go into the source package | A private local file cannot enter the package from the top folder | A new top folder must be added to the list by hand |
 | Our own ULog reader, written from the specification | We control how it handles damaged files. We can test it against pyulog as an independent reader | More work than using pyulog |
 | NumPy is the first runtime dependency | It stores large arrays and reads binary data quickly | The package is larger |
-| pyulog and hypothesis are only for development. They will be added with the tests that need them | Users do not have to install them | None known |
+| pyulog and hypothesis are only for development. hypothesis was added in step 2 of M1. pyulog will follow in step 3 | Users do not have to install them | None known |
 | The reader loads the whole file into memory | The code is simpler | A very large log needs a lot of memory |
 | The reader sorts the records of a topic by time | The analysis can rely on the order | The original order in the file is lost |
-| The reader stops with an error if a message breaks the specification | No wrong data goes into the analysis without notice | One damaged message can stop the whole file. The next step will handle damaged files |
+| The reader skips a message that breaks the specification and adds a warning. In step 1 it stopped with an error | The rest of a damaged log is still useful, for example after a crash | Users must read the warnings. Some data can be missing |
+| The reader refuses a file with circular formats, even if it could read the rest | The specification forbids them | None known |
 | The reader will be compared with pyulog on 30 public logs from at least 5 PX4 versions. Each file has at most 50 MB | Real logs show problems that our own files do not | Not done yet |
 | The reader may take at most 2 times as long as pyulog on these logs | It stays usable on real logs | Not measured yet |
 
@@ -234,9 +322,9 @@ These problems are open now.
 | Issue | What to do for now |
 |---|---|
 | The reader is not tested on real flight logs yet | Do not rely on its results |
-| The reader skips parameters, text messages and dropouts. It gives no warning about this | Use another tool for this data |
-| A damaged message in the middle of a file stops the reader with an error | None |
-| An unfinished message at the end of a file is dropped without a warning | None |
+| The reader cannot find every damage. A wrong value inside a message of the right size looks like good data | Be careful with logs that show warnings |
+| After damage, all data up to the next synchronization message is lost. Without such a message, the rest of the file is lost | Read the warnings. They show how many bytes were skipped |
+| ULog stores no time for parameter changes and dropouts. The reader gives only their order | None |
 | `tests/fixtures/` accepts every type of log. A log that belongs to another person could be added by mistake | Reviewers check each new file in that folder |
 | The style check cannot see commit messages, pull requests or error messages | Check these texts by hand |
 | A file that git does not track can still enter a local build if it is in `src/yuva/`, `tests/` or `scripts/` | Run `python scripts/check_sdist.py` before you share a package. It reports such files |

@@ -105,13 +105,19 @@ def build_layouts(
     A format can use another one that is defined later in the file. For this
     reason, call this function after all formats are known.
     """
-    order = _dependency_order(formats)
-    needed = _with_nested(formats, wanted)
+    needed = {name: formats[name] for name in _with_nested(formats, wanted)}
     layouts: dict[str, Layout] = {}
-    for name in order:
-        if name in needed:
-            layouts[name] = _build_layout(formats[name], layouts)
+    for name in _dependency_order(needed):
+        layouts[name] = _build_layout(needed[name], layouts)
     return layouts
+
+
+def check_circles(formats: Mapping[str, Format]) -> None:
+    """Raise an error if formats depend on each other in a circle.
+
+    The specification forbids this, even if no topic uses the formats.
+    """
+    _dependency_order(formats)
 
 
 def _dependency_order(formats: Mapping[str, Format]) -> list[str]:
