@@ -1,0 +1,49 @@
+[build-system]
+requires = ["hatchling>=1.27"]
+build-backend = "hatchling.build"
+
+[project]
+name = "yuva"
+dynamic = ["version"]
+description = "Reads drone flight logs and finds faults in them."
+requires-python = ">=3.12"
+license = "BSD-3-Clause"
+license-files = ["LICENSE"]
+authors = [{ name = "Atıl Arslan" }]
+dependencies = []
+
+[project.optional-dependencies]
+dev = [
+    "mypy==2.5.*",
+    "pytest==9.*",
+    "ruff==0.17.*",
+]
+
+[project.scripts]
+yuva = "yuva.cli:main"
+
+[tool.hatch.version]
+path = "src/yuva/__init__.py"
+
+# Name the files to ship. Local files that are not tracked stay out this way.
+[tool.hatch.build.targets.sdist]
+only-include = ["src/yuva", "tests"]
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/yuva"]
+
+[tool.ruff]
+target-version = "py312"
+line-length = 88
+
+[tool.ruff.lint]
+select = ["E", "W", "F", "I", "B", "UP", "ANN"]
+
+[tool.mypy]
+python_version = "3.12"
+strict = true
+files = ["src", "tests"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = ["--strict-config", "--strict-markers"]

@@ -1,0 +1,28 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+build/
+dist/
+.venv/
+venv/
+.coverage
+htmlcov/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# macOS
+.DS_Store
+
+# Editors
+.idea/
+.vscode/
+*.swp
+*~
+
+# Flight logs. Logs that belong to other people must not enter this repo.
+# The letter pairs also match upper case names such as 00000001.BIN.
+data/
+*.[uU][lL][gG]
+*.[bB][iI][nN]
