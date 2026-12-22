@@ -25,7 +25,15 @@ from ulog_builder import (
 )
 
 from yuva.info import describe
-from yuva.ulog import LogText, TopicKey, ULog, ULogError, parse_ulog, read_ulog
+from yuva.ulog import (
+    LogText,
+    ParameterChange,
+    TopicKey,
+    ULog,
+    ULogError,
+    parse_ulog,
+    read_ulog,
+)
 
 CPU = fmt("cpu:uint64_t timestamp;float load;") + subscribe("cpu")
 
@@ -49,7 +57,9 @@ def test_full_file() -> None:
     }
     assert log.multi_info == {"boot_log": ["start\n", "end"]}
     assert log.parameters == {"SYS_AUTOSTART": 4001, "MPC_XY_P": 0.5}
-    assert log.changed_parameters == [("MPC_XY_P", 1.0)]
+    assert log.changed_parameters == [
+        ParameterChange("MPC_XY_P", 1.0, not_before=1_500_000, not_after=1_600_000)
+    ]
     assert log.system_defaults == {"MPC_XY_P": 0.75, "SYS_AUTOSTART": 0}
     assert log.configuration_defaults == {"SYS_AUTOSTART": 0}
     assert log.texts == [
@@ -138,7 +148,59 @@ def test_parameters_after_the_definitions_are_changes(first: bytes) -> None:
     )
 
     assert log.parameters == {"A": 0.5}
-    assert log.changed_parameters == [("A", 0.5)]
+    assert [change[:2] for change in log.changed_parameters] == [("A", 0.5)]
+
+
+def changes(*messages: bytes) -> list[tuple[object, ...]]:
+    log = parse_ulog(header() + CPU + b"".join(messages))
+    return [change[1:] for change in log.changed_parameters]
+
+
+def change(value: int) -> bytes:
+    return info("int32_t A", struct.pack("<i", value), "P")
+
+
+def test_time_limits_of_parameter_changes() -> None:
+    assert changes(
+        change(1),  # no message with a time before it
+        record(10),
+        change(2),
+        dropout(5),  # has no time
+        change(3),
+        text("6", 20, b"hi"),
+        change(4),
+        record(30),
+        record(40),
+        change(5),  # no message with a time after it
+    ) == [(1, None, 10), (2, 10, 20), (3, 10, 20), (4, 20, 30), (5, 40, None)]
+
+
+def test_time_limits_can_be_in_the_wrong_order() -> None:
+    """The writer stored the second record too late."""
+    assert changes(record(50), change(1), record(40)) == [(1, 50, 40)]
+
+
+def test_time_limits_reach_into_appended_data() -> None:
+    body = CPU + record(10) + change(1) + b"\xff"
+    offset = len(header() + flag_bits() + body)
+    flags = flag_bits(incompat=b"\x01" + bytes(7), offsets=(offset, 0, 0))
+
+    log = parse_ulog(header() + flags + body + change(2) + record(20))
+
+    assert [c[1:] for c in log.changed_parameters] == [(1, 10, 20), (2, 10, 20)]
+
+
+def test_time_limits_use_the_place_of_the_timestamp() -> None:
+    log = parse_ulog(
+        header()
+        + fmt("late:uint8_t x;uint64_t timestamp;")
+        + subscribe("late")
+        + data(0, "BQ", 7, 10)
+        + change(1)
+        + data(0, "BQ", 7, 20)
+    )
+
+    assert log.changed_parameters == [ParameterChange("A", 1, 10, 20)]
 
 
 def test_data_after_an_unsubscription_is_skipped() -> None:
@@ -205,6 +267,22 @@ def test_damage_without_a_later_sync_message() -> None:
         "has no later synchronization message: 32 bytes were skipped"
         in (log.warnings[0])
     )
+
+
+def test_block_of_zero_bytes_is_skipped_in_one_step() -> None:
+    """A log from a real drone ended with 9 MB of zero bytes."""
+    log = parse_ulog(header() + CPU + record(1) + bytes(30_000_000) + record(2))
+
+    assert times(log) == [1, 2]
+    assert log.warnings == ["block of 30000000 zero bytes was skipped (at byte 79)"]
+
+
+@pytest.mark.parametrize("count", [1, 2, 3, 4, 5, 6])
+def test_file_that_ends_with_zero_bytes(count: int) -> None:
+    log = parse_ulog(header() + CPU + record(1) + bytes(count))
+
+    assert times(log) == [1]
+    assert len(log.warnings) == 1
 
 
 def test_damage_does_not_reach_into_appended_data() -> None:

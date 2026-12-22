@@ -28,7 +28,7 @@ YUVA is a tool that will read drone flight logs and find faults in them. The goa
 
 In Turkish, "yuva" means nest and home.
 
-**Status:** early development. YUVA can read PX4 logs in the ULog format. The reader is tested only with small files that we made. It is not tested on real flight logs yet. YUVA cannot find faults yet.
+**Status:** early development. YUVA can read PX4 logs in the ULog format. We compared the reader with pyulog on 30 real flight logs. All values were equal. YUVA cannot find faults yet.
 
 The work is split into milestones. The sections below refer to them by number.
 
@@ -67,12 +67,11 @@ A diagnosis can be wrong. For this reason, YUVA will be tested on flights with k
 
 | Feature | Status | Autopilot | Log format |
 |---|---|---|---|
-| Read logged topics into NumPy arrays | Works. Tested only with small files that we made | PX4 | ULog |
-| Read logs with data that was appended after a crash | Works. Tested only with small files that we made | PX4 | ULog |
-| Read parameters, information, text messages and dropouts | Works. Tested only with small files that we made | PX4 | ULog |
-| Read damaged or unfinished logs as far as possible | Works. Tested only with small files that we made or damaged on purpose | PX4 | ULog |
-| `yuva info` shows what a log contains | Works. Tested only with small files that we made | PX4 | ULog |
-| Compare the reader with pyulog on real logs | Planned for M1 | PX4 | ULog |
+| Read logged topics into NumPy arrays | Works. Equal to pyulog on 30 real logs | PX4 | ULog |
+| Read logs with data that was appended after a crash | Works. Equal to pyulog on 2 real logs with such data | PX4 | ULog |
+| Read parameters, information, text messages and dropouts | Works. Equal to pyulog on 30 real logs | PX4 | ULog |
+| Read damaged or unfinished logs as far as possible | Works. Tested with small files that we damaged on purpose. One of the 30 real logs is damaged too | PX4 | ULog |
+| `yuva info` shows what a log contains | Works. Its numbers are tested only with small files that we made | PX4 | ULog |
 | Find faults | Planned for M3 | PX4 | ULog |
 | Read ArduPilot logs | Planned for M4 | ArduPilot | DataFlash |
 
@@ -188,6 +187,8 @@ Some details of the result:
 - A topic with a subscription but without data is an empty array.
 - The arrays are read only.
 - Parameters from the start of the log are in `log.parameters`. Later changes are in `log.changed_parameters`.
+- ULog stores no time for a parameter change. We give two approximate limits. `not_before` is the time of the last message with a time before the change in the file. `not_after` is the time of the first one after it.
+- The real time of a change can be outside of these limits, because the drone can write messages late. A limit is `None` if there is no such message.
 - Split information entries are joined into one value.
 
 ### Damaged files
@@ -200,6 +201,7 @@ A log can be damaged or can end too early, for example after a crash. PX4 can wr
 | A message has a wrong size. The reader loses its place in the file | It continues at the next synchronization message |
 | The reader loses its place and there is no later synchronization message | It keeps all data before this place and skips the rest |
 | The file ends inside a message | It drops this message |
+| The file contains a block of zero bytes. Good messages or the end of the file follow it | It skips the block in one step |
 | The format version is unknown | It reads the file |
 | The log uses unknown features that change the format. The flag bits show this | It refuses the file with an error |
 
@@ -207,7 +209,69 @@ In all cases except the last one, `log.warnings` tells what was skipped and wher
 
 ## 9. Validation and results
 
-Not written yet. This section will be filled in at milestone M3.
+Results for fault detection do not exist yet. They will be added at milestone M3.
+
+### ULog reader
+
+We read 30 public flight logs with our reader and with pyulog 1.4.0. pyulog is the ULog reader of the PX4 project. A script compares every value of every field. Two numbers are equal only if all their bits are equal.
+
+| Measurement | Result |
+|---|---|
+| Logs | 30, together 405 MB |
+| PX4 versions | 14 release series, from v1.5 to v1.18 |
+| Vehicle types | 14, for example quadrotor, fixed wing, helicopter and ground rover |
+| Logs with dropouts, appended data or damage | 9 with dropouts, 2 with appended data, 1 with a damaged part. 2 end inside a message |
+| Equal topic fields | 42,238 of 42,238 (100%) |
+| Values in these fields | 95,568,694 |
+| Other items: information, parameters, text messages and dropouts | 54,457. All are equal |
+| Total reading time | 1.77 s with our reader, 3.47 s with pyulog |
+| Time ratio, ours to pyulog | 0.51 in total. Single logs are between 0.45 and 0.62. The target was 2 or less |
+
+Each array element counts as one field. The times are the best of three runs for each log. We measured them on a computer with an Apple M4 processor and 16 GB of memory. It used macOS 27.0.1, Python 3.12.13 and NumPy 2.5.5.
+
+These commands repeat the measurement. The first one downloads the logs into `data/` and checks their SHA-256 sums:
+
+```bash
+python -m pip install -e ".[dev]"
+python scripts/download_logs.py
+python scripts/crosscheck.py
+```
+
+`pytest -m realdata` runs the same comparison as a test. It skips each log that is not in `data/`. CI has no real logs, so it compares the two readers only on our small test files.
+
+**How the logs were selected.** The rule was written before the first comparison. No log was replaced after it. `python scripts/download_logs.py --select` makes a new selection. The public list grows, so the result can be different later.
+
+1. The log has a PX4 version from v1.5 to v1.18. It lasts between 1 and 20 minutes and does not come from a simulator.
+2. Each of the 14 versions gives one quadrotor and one vehicle of another type. Types that were chosen least often come first.
+3. Two more logs have appended data. They come from logs that their owners rated as a crash caused by software or hardware. They can be shorter than 1 minute.
+4. No vehicle is used twice. No file is larger than 50 MB.
+5. If several logs fit, the lowest SHA-256 sum of the log ID decides.
+
+[docs/crosscheck_logs.txt](docs/crosscheck_logs.txt) lists the selected logs.
+
+**Different forms of the same content.** The two readers show some content in a different form. The script translates it before it compares the values. The last column shows how often this was needed in the 30 logs.
+
+| Content | pyulog | Our reader | Count |
+|---|---|---|---|
+| `char` array | One field with numbers for each character | One byte string | 154 characters |
+| `bool` field | Number | `bool` | 7,996 fields |
+| Padding field | Shown | Hidden | 515 fields |
+| Topic without data | Missing | Empty array | 348 topics |
+| Array in an information message | Raw bytes | List of numbers | 11 |
+| Split information entry | List of parts | One joined value | 125 |
+| Level of a text message | ASCII code of the digit | Number from 0 to 7 | 22,618 |
+| Time of a parameter change | One approximate time | Two limits | 37 |
+| Records out of time order | Order of the file | Sorted by time | 0 |
+| Topic that gets a second `msg_id` | Two topics | One topic | 0 |
+| Text bytes that are not UTF-8 | Left out | Marked with U+FFFD | 0 |
+
+The last three forms did not appear in the real logs. Only our small test files cover them.
+
+**Time of parameter changes.** The logs have 37 parameter changes. The time from pyulog is inside our two limits for all 37. This does not prove that the time is correct, because both readers estimate it from nearby messages. The limits are between 0.1 ms and 34 ms apart.
+
+Newer PX4 versions also log a topic with the name `parameter_update`. All 14 selected logs from v1.12 or newer have it. None of the 16 older logs have it. It has a time, but it does not contain the name of the parameter. Our reader does not use it to find the time of a change.
+
+**Limits of this check.** It shows that two readers agree. If both understand the specification in the same wrong way, the check cannot find it. There are only two or three logs for each PX4 version.
 
 ## 10. Technical requirements
 
@@ -216,7 +280,8 @@ Not written yet. This section will be filled in at milestone M3.
 | Python | 3.12 or newer. CI tests only 3.12 |
 | Operating system | CI tests Ubuntu and macOS. Windows is not tested yet |
 | Memory | The reader loads the whole file into memory. The exact need is not measured yet |
-| Speed and log size limits | Not measured yet |
+| Speed | 405 MB of logs in 1.77 s on an Apple M4 computer. Section 9 has the details |
+| Log size limit | Not measured yet. The largest tested log has 40 MB |
 
 This library is installed with the package.
 
@@ -230,6 +295,7 @@ These tools are used for development. They are not installed with the package.
 |---|---|---|
 | [pytest](https://pypi.org/project/pytest/) | Runs the tests | MIT |
 | [hypothesis](https://pypi.org/project/hypothesis/) | Creates random input for the tests | MPL-2.0 |
+| [pyulog](https://pypi.org/project/pyulog/) | Second reader for the comparison in section 9 | BSD-3-Clause |
 | [ruff](https://pypi.org/project/ruff/) | Checks code style and format | MIT |
 | [mypy](https://pypi.org/project/mypy/) | Checks type hints | MIT |
 | [hatchling](https://pypi.org/project/hatchling/) | Builds the package | MIT |
@@ -289,11 +355,23 @@ Done: all message types of the specification, recovery after damage, warnings an
 | Problem | Solution |
 |---|---|
 | A message with an unknown type can be a new feature or a sign of damage. The specification does not say how to tell them apart | The reader looks at the messages behind it. If a good message follows, it skips only the unknown one. If not, it searches for the next synchronization message |
-| Failed: the first version missed a synchronization message if a wrong size ended inside it. A test with random damage found this. One changed byte hid all later data | The search now also covers a synchronization message that starts inside the current message |
-| Failed: the second version still missed it if the wrong size ended exactly at the start of another message. The same test found this | The reader now searches inside every message that is not plain data |
+| First attempt: the reader missed a synchronization message if a wrong size ended inside it. A test with random damage found this. One changed byte hid all later data | The search now also covers a synchronization message that starts inside the current message |
+| Second attempt: the reader still missed it if the wrong size ended exactly at the start of another message. The same test found this | The reader now searches inside every message that is not plain data |
 | A log with many unknown messages could make the reader check the same messages again and again | It remembers up to which place it has already checked. A test with 200,000 unknown messages covers this |
 | A text entry can be split in the middle of a character | The reader joins the bytes first and then turns them into text |
-| Parameter changes have no time in ULog | The reader keeps only their order. See section 13 |
+| Parameter changes have no time in ULog | The reader keeps only their order. Step 3 added approximate time limits |
+
+**Step 3: comparison with pyulog on real logs** ([pull request 5](https://github.com/atilbarslan/yuva/pull/5))
+
+Done: a download script, a list of 30 public logs, a script that compares both readers and time limits for parameter changes. Section 9 shows the results.
+
+| Problem | Solution |
+|---|---|
+| One log was read 8.8 times slower than with pyulog. It contains 9 MB of zero bytes. The reader treated every 3 bytes as an unknown message | The reader now skips such a block in one step. The ratio for this log is now 0.62. For all logs it went from 1.30 to 0.51 |
+| Two old logs have the format version 0. The specification does not describe it. The reader gave a warning | All values were equal to pyulog, so the reader now accepts version 0 without a warning |
+| The two readers show some content in a different form. Real differences could hide behind this | The script counts each form. Tests give the two readers different files and check that the difference is reported |
+| Our test file with damage gives a different result in pyulog. We built the file, so we know its content. It has two records that can be read. Our reader finds both. pyulog finds one | This file is not part of the comparison with pyulog. It has its own test |
+| Few logs have appended data. The public list does not show which ones | The script reads the first 59 bytes of logs that were rated as a crash. It found 2 in 402 logs |
 
 ## 12. Decisions and trade-offs
 
@@ -302,18 +380,19 @@ These decisions were made in M0 and M1. Later milestones will add more.
 | Decision | Reason | Trade-off |
 |---|---|---|
 | License: BSD-3-Clause | It allows commercial use. PX4 and pyulog use the same type of license | Others may use the code in closed products |
-| Language: Python 3.12 | The analysis needs signal processing. Examples are filters and the FFT, which shows the frequencies in a signal. NumPy and SciPy already provide these tools, so we do not have to write them. They will be added when the analysis needs them. Python also lets our tests compare our reader directly with pyulog | Python can be slow on large files. The speed is not measured yet |
+| Language: Python 3.12 | The analysis needs signal processing. Examples are filters and the FFT, which shows the frequencies in a signal. NumPy and SciPy already provide these tools, so we do not have to write them. They will be added when the analysis needs them. Python also lets our tests compare our reader directly with pyulog | Python can be slow on large files. Section 9 shows the speed of the reader |
 | Fault detection with rules and physics, not machine learning | Each alarm has a physical reason that a user can check. No training data is needed | Each fault type needs its own rule. A fault without a rule will not be found |
 | `pyproject.toml` names the folders that go into the source package | A private local file cannot enter the package from the top folder | A new top folder must be added to the list by hand |
 | Our own ULog reader, written from the specification | We control how it handles damaged files. We can test it against pyulog as an independent reader | More work than using pyulog |
 | NumPy is the first runtime dependency | It stores large arrays and reads binary data quickly | The package is larger |
-| pyulog and hypothesis are only for development. hypothesis was added in step 2 of M1. pyulog will follow in step 3 | Users do not have to install them | None known |
+| pyulog and hypothesis are only for development | Users do not have to install them | None known |
 | The reader loads the whole file into memory | The code is simpler | A very large log needs a lot of memory |
 | The reader sorts the records of a topic by time | The analysis can rely on the order | The original order in the file is lost |
 | The reader skips a message that breaks the specification and adds a warning. In step 1 it stopped with an error | The rest of a damaged log is still useful, for example after a crash | Users must read the warnings. Some data can be missing |
 | The reader refuses a file with circular formats, even if it could read the rest | The specification forbids them | None known |
-| The reader will be compared with pyulog on 30 public logs from at least 5 PX4 versions. Each file has at most 50 MB | Real logs show problems that our own files do not | Not done yet |
-| The reader may take at most 2 times as long as pyulog on these logs | It stays usable on real logs | Not measured yet |
+| The reader is compared with pyulog on 30 public logs from at least 5 PX4 versions. Each file has at most 50 MB | Real logs show problems that our own files do not | The logs are not in the repo, so CI cannot run this comparison |
+| Parameter changes get two approximate time limits | The analysis needs to know if a change came before or after a fault | The limits can be wrong if the drone wrote messages late |
+| The reader may take at most 2 times as long as pyulog on these logs | It stays usable on real logs | None known. The measured ratio is 0.51 |
 
 ## 13. Known issues
 
@@ -321,18 +400,19 @@ These problems are open now.
 
 | Issue | What to do for now |
 |---|---|
-| The reader is not tested on real flight logs yet | Do not rely on its results |
+| The reader is tested on 30 real logs, but only on two or three for each PX4 version | Compare important results with a second tool |
 | The reader cannot find every damage. A wrong value inside a message of the right size looks like good data | Be careful with logs that show warnings |
 | After damage, all data up to the next synchronization message is lost. Without such a message, the rest of the file is lost | Read the warnings. They show how many bytes were skipped |
-| ULog stores no time for parameter changes and dropouts. The reader gives only their order | None |
+| ULog stores no time for parameter changes. The limits `not_before` and `not_after` are approximate | Do not use them as exact times |
+| ULog stores no time for dropouts. The reader gives only their order and duration | None |
 | `tests/fixtures/` accepts every type of log. A log that belongs to another person could be added by mistake | Reviewers check each new file in that folder |
 | The style check cannot see commit messages, pull requests or error messages | Check these texts by hand |
-| A file that git does not track can still enter a local build if it is in `src/yuva/`, `tests/` or `scripts/` | Run `python scripts/check_sdist.py` before you share a package. It reports such files |
+| A file that git does not track can still enter a local build if it is in `src/yuva/`, `tests/`, `scripts/` or `docs/` | Run `python scripts/check_sdist.py` before you share a package. It reports such files |
 | Windows is not tested | Use macOS or Linux |
 
 ## 14. Data sources and credits
 
-The reader uses the ULog specification in the PX4 documentation. No flight data from other people is used yet. [docs/DATA.md](docs/DATA.md) lists all sources with their licenses and the rules for using them.
+The reader uses the ULog specification in the PX4 documentation. The comparison in section 9 uses 30 public logs from PX4 Flight Review. We thank the pilots who shared them. The logs are not part of this repo. [docs/DATA.md](docs/DATA.md) lists all sources with their licenses and the rules for using them.
 
 | Source | Credit | License |
 |---|---|---|
@@ -362,7 +442,10 @@ pytest
 | `tests/ulog_builder.py` | Builds the small ULog files in `tests/fixtures/ulog/` |
 | `scripts/check_style.py` | Checks the writing style of all text |
 | `scripts/check_sdist.py` | Checks which files go into the source package |
-| `docs/DATA.md` | Planned data sources and their licenses |
+| `scripts/download_logs.py` | Selects and downloads the public logs for the comparison |
+| `scripts/crosscheck.py` | Compares our reader with pyulog and measures the speed |
+| `docs/DATA.md` | Data sources and their licenses |
+| `docs/crosscheck_logs.txt` | The public logs for the comparison with their SHA-256 sums |
 | `.github/` | CI workflow and pull request template |
 
 ## 17. License and citation

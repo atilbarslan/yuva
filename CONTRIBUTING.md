@@ -21,9 +21,18 @@ CI runs these commands on Ubuntu and macOS. Run them before you open a pull requ
 | `ruff check .` | Common mistakes in the code |
 | `ruff format --check .` | Code format |
 | `mypy` | Type hints in strict mode |
-| `pytest` | The tests in `tests/` |
+| `pytest` | The tests in `tests/`. Tests on real logs are skipped if `data/` is empty |
 | `python scripts/check_style.py` | The writing rules below |
 | `python scripts/check_sdist.py` | The source package holds only files that git tracks. This command needs a network connection |
+
+If you change the reader, also compare it with pyulog on real logs:
+
+```bash
+python scripts/download_logs.py
+python scripts/crosscheck.py
+```
+
+The download has 405 MB.
 
 ## Pull requests
 

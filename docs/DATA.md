@@ -15,7 +15,7 @@ We cite these documents. We do not copy their text or tables into this repo.
 
 | Source | Use | License | In this repo | Status |
 |---|---|---|---|---|
-| [PX4 Flight Review](https://logs.px4.io) public logs | Tests of the reader. False alarm rate on healthy flights | CC-BY | No. The logs contain flight locations of other people | planned |
+| [PX4 Flight Review](https://logs.px4.io) public logs | Tests of the reader. False alarm rate on healthy flights | CC-BY | No. The logs contain flight locations of other people. [crosscheck_logs.txt](crosscheck_logs.txt) lists only log IDs, SHA-256 sums, sizes, versions and vehicle types | in use for the tests of the reader |
 | [RflyMAD](https://rfly-openha.github.io/documents/4_resources/dataset.html) by Beihang University | Evaluation on flights with known faults | Copyright by the Reliable Flight Control Group. Non-commercial use only | No. The license does not fit this repo | planned |
 | Our own small test files in `tests/fixtures/ulog/` | Tests of the reader | Same license as this repo | Yes | in use |
 | Our own synthetic flights | Tests and examples | Same license as this repo | Small files only | planned |
