@@ -17,7 +17,7 @@ def test_version_prints_name_and_version(capsys: pytest.CaptureFixture[str]) -> 
         main(["--version"])
 
     assert exit_info.value.code == 0
-    assert capsys.readouterr().out == "yuva 0.0.1\n"
+    assert capsys.readouterr().out == f"yuva {__version__}\n"
 
 
 def test_installed_command_prints_version() -> None:

@@ -26,3 +26,8 @@ htmlcov/
 data/
 *.[uU][lL][gG]
 *.[bB][iI][nN]
+*.[tT][lL][oO][gG]
+*.[lL][oO][gG]
+
+# Our own small test logs are allowed. Keep this rule last.
+!tests/fixtures/**
