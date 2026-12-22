@@ -53,7 +53,7 @@ The style check reports these as errors:
 - A comma before "and".
 - A line that holds only `---`.
 - An emoji.
-- One of these words or a form of it: `seamless`, `robust`, `cutting-edge`, `leverage`, `powerful`, `comprehensive`, `delve`, `unleash`, `game-changer`.
+- One of these words or a form of it: `seamless`, `robust`, `cutting-edge`, `leverage`, `powerful`, `comprehensive`, `delve`, `unleash`, `game-changer`, `holistic`, `meticulous`, `streamline`.
 
 The style check lists sentences with more than 25 words as warnings.
 
@@ -65,4 +65,4 @@ The style check cannot test these rules. Please check them yourself:
 - Be honest. Do not hide failures or limits.
 - Only write numbers that were measured. If a value is not measured yet, write "not measured yet".
 
-The style check reads all Markdown files that git tracks. In Python files it reads only comments and docstrings. It skips code blocks and inline code in Markdown files. It cannot see commit messages, pull requests or error messages, so check those by hand.
+The style check reads all Markdown files that git tracks. In Python files it reads only comments, docstrings and other texts that stand alone. An example is the text below a field. It skips code blocks and inline code in Markdown files. It cannot see commit messages, pull requests or error messages, so check those by hand.

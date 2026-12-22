@@ -1,12 +1,14 @@
 """Download the public flight logs for the cross-check.
 
 Without options, the script downloads the logs from docs/crosscheck_logs.txt into
-data/ and checks their SHA-256 sums. Git ignores the data/ folder. The logs belong
-to other people, so they must not enter the repo.
+data/ and checks their SHA-256 sums. A file with a wrong sum is downloaded again.
+Git ignores the data/ folder. The logs belong to other people, so they must not
+enter the repo.
 
 With --select, it makes a new selection from the public list of PX4 Flight Review
-and writes docs/crosscheck_logs.txt. The selection does not look at the result of
-our reader. The rule is:
+and writes docs/crosscheck_logs.txt. It sends one request at a time and waits
+between them. Do not run it again to get other results. The selection does not
+look at the result of our reader. The rule is:
 
 1. Take only logs that have a PX4 version from v1.5 to v1.18, last between 1 and 20
    minutes and do not come from a simulator.
@@ -24,7 +26,9 @@ import gzip
 import hashlib
 import json
 import re
+import shutil
 import sys
+import time
 import urllib.request
 from collections import Counter
 from collections.abc import Callable, Iterable, Iterator
@@ -40,6 +44,8 @@ LIST_URL = "https://review.px4.io/dbinfo"
 DOWNLOAD_URL = "https://review.px4.io/download?log="
 USER_AGENT = "yuva-crosscheck"
 WORKERS = 4
+# The wait before each request of a new selection, in seconds.
+PAUSE = 0.5
 
 MINOR_VERSIONS = range(5, 19)
 MIN_SECONDS = 60
@@ -138,11 +144,12 @@ def select(
 
     def take(candidates: Iterable[Entry], count: int) -> None:
         for entry in candidates:
-            if count == 0:
-                return
             if entry.vehicle not in {c.vehicle for c in chosen} and is_small(entry):
                 chosen.append(entry)
                 count -= 1
+                # Stop at once. The next candidate could cost many requests.
+                if count == 0:
+                    return
 
     # The logs with appended data are rare, so they come first.
     take(find_appended([e for e in ordered if e.rating == CRASH_RATING]), APPENDED_LOGS)
@@ -192,10 +199,11 @@ def has_appended_data(entry: Entry) -> bool:
 
 
 def find_appended_online(entries: list[Entry]) -> Iterator[Entry]:
-    """Yield the logs that have appended data."""
-    with ThreadPoolExecutor(WORKERS) as pool:
-        results = list(pool.map(has_appended_data, entries))
-    yield from (entry for entry, found in zip(entries, results, strict=True) if found)
+    """Yield the logs that have appended data. Look at a log only when needed."""
+    for entry in entries:
+        time.sleep(PAUSE)
+        if has_appended_data(entry):
+            yield entry
 
 
 def read_list(path: Path = LIST_FILE) -> list[ListedLog]:
@@ -220,21 +228,47 @@ def sha256_of(path: Path) -> str:
         return hashlib.file_digest(file, "sha256").hexdigest()
 
 
-def download(log_id: str) -> Path:
-    """Download one log into data/ if it is not there yet."""
+def download(log_id: str, sha256: str | None = None) -> Path:
+    """Download one log into data/ if a good copy is not there yet.
+
+    Without a SHA-256 sum, a file that is already there cannot be checked. It is
+    downloaded again.
+    """
     if not re.fullmatch(r"[0-9a-f-]{36}", log_id):
         raise ValueError(f"log ID is not valid: {log_id!r}")
     path = DATA_FOLDER / f"{log_id}.ulg"
     if path.exists():
-        return path
+        if sha256_of(path) == sha256:
+            return path
+        reason = (
+            "has no known SHA-256 sum" if sha256 is None else "has a wrong SHA-256 sum"
+        )
+        print(f"{path.name} {reason}, downloading it again", flush=True)
     DATA_FOLDER.mkdir(exist_ok=True)
-    content = open_url(DOWNLOAD_URL + log_id)
     # An interrupted download must not look like a complete file.
     part = path.with_suffix(".part")
-    part.write_bytes(content)
-    part.rename(path)
-    print(f"downloaded {path.name}: {len(content) / 1e6:.1f} MB", flush=True)
+    try:
+        _save(DOWNLOAD_URL + log_id, part)
+        part.replace(path)
+    finally:
+        part.unlink(missing_ok=True)
+    print(f"downloaded {path.name}: {path.stat().st_size / 1e6:.1f} MB", flush=True)
     return path
+
+
+def _save(url: str, path: Path) -> None:
+    """Write the answer of the server to a file in small pieces."""
+    request = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
+    with (
+        urllib.request.urlopen(request, timeout=60) as response,
+        path.open("wb") as file,
+    ):
+        shutil.copyfileobj(response, file)
+        size = file.tell()
+        expected = response.headers.get("Content-Length")
+    # Python does not report a connection that ends too early in this case.
+    if expected is not None and size != int(expected):
+        raise OSError(f"download ended after {size} of {expected} bytes: {url}")
 
 
 def make_selection() -> None:
@@ -242,11 +276,19 @@ def make_selection() -> None:
     print("loading the public list", flush=True)
     entries = parse_entries(open_url(LIST_URL))
     print(f"{len(entries)} logs in the list, selecting", flush=True)
-    chosen = select(
-        entries, lambda entry: 0 < file_size(entry) <= MAX_BYTES, find_appended_online
+
+    def is_small(entry: Entry) -> bool:
+        time.sleep(PAUSE)
+        return 0 < file_size(entry) <= MAX_BYTES
+
+    chosen = select(entries, is_small, find_appended_online)
+    known = (
+        {log.log_id: log.sha256 for log in read_list()} if LIST_FILE.exists() else {}
     )
-    with ThreadPoolExecutor(WORKERS) as pool:
-        paths = list(pool.map(download, [entry.log_id for entry in chosen]))
+    paths = []
+    for entry in chosen:
+        time.sleep(PAUSE)
+        paths.append(download(entry.log_id, known.get(entry.log_id)))
     write_list(
         ListedLog(
             entry.log_id,
@@ -264,7 +306,11 @@ def download_listed() -> int:
     """Download all listed logs and check them. Return the exit code."""
     logs = read_list()
     with ThreadPoolExecutor(WORKERS) as pool:
-        paths = list(pool.map(download, [log.log_id for log in logs]))
+        paths = list(
+            pool.map(
+                download, [log.log_id for log in logs], [log.sha256 for log in logs]
+            )
+        )
     wrong = [
         path.name
         for log, path in zip(logs, paths, strict=True)

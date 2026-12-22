@@ -87,6 +87,25 @@ def test_different_forms_are_counted_and_are_not_differences() -> None:
     assert (result.changes, result.changes_inside) == (1, 1)
 
 
+BOOLS = header() + flag_bits() + fmt("t:uint64_t timestamp;bool b;") + subscribe("t")
+
+
+def test_other_bool_bytes_are_a_different_form() -> None:
+    result = compare_bytes(BOOLS + data(0, "QB", 1, 70) + data(0, "QB", 2, 0))
+
+    assert result.differences == []
+    assert dict(result.forms) == {"bool": 1, "bool byte": 1}
+
+
+@pytest.mark.parametrize(("ours", "theirs"), [(70, 0), (0, 70), (0, 1)])
+def test_different_bool_values_are_reported(ours: int, theirs: int) -> None:
+    records = [
+        data(0, "QB", 1, 70) + data(0, "QB", 2, value) for value in (ours, theirs)
+    ]
+
+    assert compare_bytes(BOOLS + records[0], BOOLS + records[1]).differences
+
+
 START = header() + flag_bits() + TYPES + subscribe("t") + RECORD
 
 

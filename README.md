@@ -143,7 +143,7 @@ Only the `yuva info` command exists so far. The rest of this guide will be writt
 | Line | Meaning |
 |---|---|
 | PX4 version | The version number and the git hash of the PX4 software. It is "unknown" if the log does not contain it |
-| Logged time | The time from the start of logging to the last record. Logging can start before takeoff, so this can be longer than the flight |
+| Logged time | The time from the start of logging to the last record. If the log has no records, the last text message counts. Logging can start before takeoff, so this can be longer than the flight |
 | Parameters | The number of settings that the log stores at its start |
 | Dropouts | How often the drone could not write its log fast enough. The second number is the total duration of the lost data |
 | Topics | The recorded data. The rate is the mean number of records per second between the first and the last record |
@@ -165,6 +165,15 @@ The reader works in these steps:
 4. It collects the logged bytes of each subscription. A subscription connects a topic to a short number, the `msg_id`.
 5. It turns the format of each topic into a NumPy data type. At the end, NumPy reads all bytes of a topic in one step.
 6. It checks the time order. If records are out of order, it sorts them by time.
+7. It checks the `bool` fields. A byte other than 0 and 1 is set to 1. A warning names the field and the number of values.
+
+A ULog file has two sections. The definitions section ends before the first subscription or text message. This is the rule of the specification. A tagged text message counts as a text message here. The data section follows.
+
+| Message in the data section | What the reader does |
+|---|---|
+| Parameter (`P`) | It stores the value as a change |
+| Default parameter (`Q`) or information (`I`, `M`) | It stores the value as usual. The specification allows these messages here |
+| Format (`F`) | It uses the format and adds a warning. The specification does not list this message for the data section |
 
 | Section of the specification | Where in the code |
 |---|---|
@@ -182,6 +191,7 @@ Some details of the result:
 
 - Each topic is one structured array. A field is read with its name, for example `records["x"]`.
 - A nested format is a record inside a record. An array of 3 values has 3 columns.
+- A `bool` is always stored as 0 or 1.
 - Padding fields are not shown. They only fill space between other fields.
 - A `char` array is a byte string. Zero bytes at its end are not shown.
 - A topic with a subscription but without data is an empty array.
@@ -224,8 +234,8 @@ We read 30 public flight logs with our reader and with pyulog 1.4.0. pyulog is t
 | Equal topic fields | 42,238 of 42,238 (100%) |
 | Values in these fields | 95,568,694 |
 | Other items: information, parameters, text messages and dropouts | 54,457. All are equal |
-| Total reading time | 1.77 s with our reader, 3.47 s with pyulog |
-| Time ratio, ours to pyulog | 0.51 in total. Single logs are between 0.45 and 0.62. The target was 2 or less |
+| Total reading time | 1.76 s with our reader, 3.45 s with pyulog |
+| Time ratio, ours to pyulog | 0.51 in total. Single logs are between 0.45 and 0.63. The target was 2 or less |
 
 Each array element counts as one field. The times are the best of three runs for each log. We measured them on a computer with an Apple M4 processor and 16 GB of memory. It used macOS 27.0.1, Python 3.12.13 and NumPy 2.5.5.
 
@@ -239,7 +249,7 @@ python scripts/crosscheck.py
 
 `pytest -m realdata` runs the same comparison as a test. It skips each log that is not in `data/`. CI has no real logs, so it compares the two readers only on our small test files.
 
-**How the logs were selected.** The rule was written before the first comparison. No log was replaced after it. `python scripts/download_logs.py --select` makes a new selection. The public list grows, so the result can be different later.
+**How the logs were selected.** The rule was written before the first comparison. No log was replaced after it. `python scripts/download_logs.py --select` made this selection. Do not run it again to get other results. The public list grows, so a new selection can be different.
 
 1. The log has a PX4 version from v1.5 to v1.18. It lasts between 1 and 20 minutes and does not come from a simulator.
 2. Each of the 14 versions gives one quadrotor and one vehicle of another type. Types that were chosen least often come first.
@@ -249,12 +259,18 @@ python scripts/crosscheck.py
 
 [docs/crosscheck_logs.txt](docs/crosscheck_logs.txt) lists the selected logs.
 
+**How the logs are downloaded.** The [PX4 documentation](https://docs.px4.io/main/en/dev_log/flight_log_analysis_statistical.html) says that the public logs can be downloaded in bulk. It names a script of the PX4 project for this. We wrote our own script, which uses the same public server. We keep the number of requests small:
+
+- The normal download gets only the 30 listed logs. A log that is already in `data/` with the right SHA-256 sum is not downloaded again.
+- `--select` sends one request at a time and waits 0.5 s before each one. It stops the search for appended data as soon as it has enough logs.
+
 **Different forms of the same content.** The two readers show some content in a different form. The script translates it before it compares the values. The last column shows how often this was needed in the 30 logs.
 
 | Content | pyulog | Our reader | Count |
 |---|---|---|---|
 | `char` array | One field with numbers for each character | One byte string | 154 characters |
 | `bool` field | Number | `bool` | 7,996 fields |
+| `bool` byte other than 0 and 1 | Raw byte, for example 70 | Set to 1 | 510 values |
 | Padding field | Shown | Hidden | 515 fields |
 | Topic without data | Missing | Empty array | 348 topics |
 | Array in an information message | Raw bytes | List of numbers | 11 |
@@ -264,6 +280,8 @@ python scripts/crosscheck.py
 | Records out of time order | Order of the file | Sorted by time | 0 |
 | Topic that gets a second `msg_id` | Two topics | One topic | 0 |
 | Text bytes that are not UTF-8 | Left out | Marked with U+FFFD | 0 |
+
+For a `bool` byte other than 0 and 1, the script checks that our value is 1. All 510 values are in one field, `has_vtol_approach` of the topic `rtl_status`. They come from 7 logs with PX4 v1.15 or newer. We do not know why PX4 writes them.
 
 The last three forms did not appear in the real logs. Only our small test files cover them.
 
@@ -348,6 +366,8 @@ Done: header, flag bits, appended data, formats, subscriptions and logged data. 
 | A damaged file could describe a huge or very deep format | A format can have at most 65535 bytes, because a message cannot be larger. It can have at most 100 levels. The specification has no limit for levels |
 | The helper that builds test files could have the same error as the reader | One test uses bytes that we wrote by hand. We also read the three test files with pyulog by hand. All values were the same. This check is not part of the test suite. Step 3 will turn it into a test |
 
+Note: the reader has worked in a different way since step 2. It builds the data type of a topic when it reads the subscription. This is possible because all formats come in the definitions section, before the first subscription.
+
 **Step 2: other messages, damaged files and the first command** ([pull request 4](https://github.com/atilbarslan/yuva/pull/4))
 
 Done: all message types of the specification, recovery after damage, warnings and the `yuva info` command. Tests with random damage use hypothesis.
@@ -373,6 +393,29 @@ Done: a download script, a list of 30 public logs, a script that compares both r
 | Our test file with damage gives a different result in pyulog. We built the file, so we know its content. It has two records that can be read. Our reader finds both. pyulog finds one | This file is not part of the comparison with pyulog. It has its own test |
 | Few logs have appended data. The public list does not show which ones | The script reads the first 59 bytes of logs that were rated as a crash. It found 2 in 402 logs |
 
+### M1.1: fixes after an independent audit
+
+([pull request 6](https://github.com/atilbarslan/yuva/pull/6))
+
+After M1, an independent audit checked the code and the documents. The lead decided which findings to fix.
+
+| Finding | Fix |
+|---|---|
+| `bool` fields in real logs can hold bytes such as 70. The reader kept these bytes | The reader sets them to 1 and adds a warning. The comparison with pyulog counts them |
+| The search for appended data asked for all 402 crash logs before it chose two | It stops when it has enough logs. A new selection sends one request at a time and waits between them |
+| A download was kept in memory. A failed download could leave a partial file | The script writes in small pieces and deletes the partial file after an error. It also notices a connection that ends too early |
+| A wrong file in `data/` was reported but not replaced | The script says so and downloads the file again |
+| A format in the data section gave no warning | It gives one now. None of the 30 real logs has this case |
+| An information message could have an empty array of any type | Only `char[0]` is accepted. 29 of the 30 real logs use it. No other empty array appears in them |
+| A zero before a used offset of appended data gave no warning | It gives one now |
+| `yuva info` showed no time for a log with only text messages. It could also read a `bool` as a version number | Both are fixed |
+| The output of `scripts/crosscheck.py` cut the version text after 24 characters | It shows the full text |
+| The style check did not read the texts below fields and variables. A docstring could hide a comment on the same line | It reads all of them. This found no new errors in our text |
+| The style check stopped with a Python error outside of a git repo | It shows a clear message |
+| The log entry about data types in step 1 was out of date | It has a note now |
+
+We did not agree with one finding. It said that the definitions section ends at the wrong place and that `Q` messages in the data section need a warning. The specification says that the section ends before the first subscription or text message. It also lists `Q` as a message of the data section. We kept this behavior and described it in section 8.
+
 ## 12. Decisions and trade-offs
 
 These decisions were made in M0 and M1. Later milestones will add more.
@@ -385,6 +428,9 @@ These decisions were made in M0 and M1. Later milestones will add more.
 | `pyproject.toml` names the folders that go into the source package | A private local file cannot enter the package from the top folder | A new top folder must be added to the list by hand |
 | Our own ULog reader, written from the specification | We control how it handles damaged files. We can test it against pyulog as an independent reader | More work than using pyulog |
 | NumPy is the first runtime dependency | It stores large arrays and reads binary data quickly | The package is larger |
+| NumPy must be version 2 or newer | We test only with NumPy 2. We did not check if older versions work | Users with NumPy 1 must update it |
+| The reader sets `bool` bytes other than 0 and 1 to 1 and adds a warning | The analysis can rely on 0 and 1. The value stays true | The original byte is lost |
+| The style check also bans the word families of `holistic`, `meticulous` and `streamline`. Words such as ensure, crucial and rigorous stay allowed | The first group is mostly marketing language. The second group has normal uses | Reviewers must check how the allowed words are used |
 | pyulog and hypothesis are only for development | Users do not have to install them | None known |
 | The reader loads the whole file into memory | The code is simpler | A very large log needs a lot of memory |
 | The reader sorts the records of a topic by time | The analysis can rely on the order | The original order in the file is lost |
@@ -403,6 +449,9 @@ These problems are open now.
 | The reader is tested on 30 real logs, but only on two or three for each PX4 version | Compare important results with a second tool |
 | The reader cannot find every damage. A wrong value inside a message of the right size looks like good data | Be careful with logs that show warnings |
 | After damage, all data up to the next synchronization message is lost. Without such a message, the rest of the file is lost | Read the warnings. They show how many bytes were skipped |
+| Real logs can hold `bool` bytes other than 0 and 1. This is solved: the reader sets them to 1. We do not know why PX4 writes them | Read the warnings. They name the field. Its content may have no meaning in this log |
+| The reader loads the whole file into memory. The largest file that works is not measured yet | Be careful with logs that are much larger than 40 MB |
+| A [post in the PX4 forum](https://discuss.px4.io/t/49391) says that the script of the PX4 project sends at most 10 requests per minute. Our script can be faster. The `robots.txt` file of the server also asks automatic programs not to read the site | Download only the listed logs. Do not run `--select` again without a reason |
 | ULog stores no time for parameter changes. The limits `not_before` and `not_after` are approximate | Do not use them as exact times |
 | ULog stores no time for dropouts. The reader gives only their order and duration | None |
 | `tests/fixtures/` accepts every type of log. A log that belongs to another person could be added by mistake | Reviewers check each new file in that folder |

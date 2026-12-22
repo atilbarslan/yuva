@@ -56,6 +56,13 @@ def test_error_rules(text: str, rule: str) -> None:
         "unleash",
         "game-changer",
         "game-changing",
+        "holistic",
+        "holistically",
+        "meticulous",
+        "meticulously",
+        "streamline",
+        "streamlined",
+        "streamlining",
     ],
 )
 def test_banned_words(word: str) -> None:
@@ -73,6 +80,7 @@ def test_banned_words(word: str) -> None:
         "| a | b |\n|---|---|\n| 1 | 2 |",
         "Do not use emoji.",
         "The power is full.",
+        "Rigorous tests are crucial to ensure this.",
     ],
 )
 def test_allowed_text(text: str) -> None:
@@ -124,6 +132,29 @@ def run() -> str:
     ]
 
 
+def test_python_reads_texts_below_fields_and_variables() -> None:
+    source = '''LIMIT = 5
+"""A robust limit."""
+
+
+class Log:
+    size: int
+    """The size, and more."""
+    name: str = "robust"
+'''
+    assert errors(source, ".py") == [
+        (2, "banned word"),
+        (7, 'comma before "and"'),
+    ]
+
+
+@pytest.mark.parametrize(
+    "line", ['"""A robust text."""  # fine', '"""Fine."""  # a robust comment']
+)
+def test_python_docstring_and_comment_on_one_line(line: str) -> None:
+    assert errors(line + "\n", ".py") == [(1, "banned word")]
+
+
 def test_python_comma_and_across_comment_lines() -> None:
     assert errors("# Red, green,\n# and blue\n", ".py") == [(1, 'comma before "and"')]
 
@@ -171,6 +202,15 @@ def test_main_passes_with_a_warning(
 
     assert main(tmp_path) == 0
     assert "long.md:1: warning: long sentence: 26 words" in capsys.readouterr().out
+
+
+def test_main_outside_of_a_git_repo(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    assert main(tmp_path) == 1
+    message = capsys.readouterr().err
+    assert "error: git cannot list the files" in message
+    assert "Run this script in a clone of the repo." in message
 
 
 def test_main_ignores_files_that_git_does_not_track(

@@ -113,6 +113,9 @@ def parse_info(payload: bytes) -> KeyValue:
         raise ULogError(f"key is not valid: {key[:80]!r}")
 
     length = 1 if match["length"] is None else int(match["length"])
+    # PX4 writes char[0] for an empty text. Other empty arrays have no known use.
+    if length == 0 and match["type"] != "char":
+        raise ULogError(f"{match['name']!r} is an array of length 0")
     needed = BASIC_TYPES[match["type"]].itemsize * length
     raw = payload[end:]
     if len(raw) != needed:
