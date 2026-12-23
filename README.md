@@ -69,13 +69,13 @@ I am Atıl Arslan. I studied physics at Middle East Technical University (METU) 
 
 From 2018 to 2019, I worked on the Eastern Anatolia Observatory project at METU. I followed the progress of the project and wrote its reports.
 
-My first real work with software was in a course on digital electronics at METU. Most of the work in this course was programming. I also helped other students in the class with their code. The professor of the luminescence laboratory noticed my results and my discipline in this course. In 2019, the professor asked me to join the lab as an assistant. I built control units for the devices of the lab. The electronic design, the mechanical design, the experiments, the software and the reports were all my work. The software ran on Arduino and Python.
+My first real work with software was in a course on digital electronics at METU. Most of the work in this course was programming. I also helped other students in the class with their code. The professor of the luminescence laboratory noticed my results and my discipline in this course. In 2019, the professor asked me to join the lab as an unpaid research assistant. I built control units for the devices of the lab. The electronic design, the mechanical design, the experiments, the software and the reports were all my work. The software ran on Arduino and Python.
 
 From 2021 to 2023, I studied cybersecurity and earned certificates. In 2022, I did a penetration testing internship at a security company in Istanbul. I finished it with the highest score of all interns.
 
-In 2023, I trained as a UAV pilot at a Turkish aerospace company and finished first in my class. After the training, I flew there as a UAV pilot.
+In 2023, I trained as a UAV pilot at a UAV manufacturer in Türkiye and finished first in my class. After the training, I flew MALE-class drones there. Before I left, I also worked as an instructor pilot.
 
-In 2026, I founded Paxroute and developed it myself. It is a B2B software product for route planning.
+In 2026, I built [Shuttle & Valet Ops](https://github.com/atilbarslan/shuttle-valet-ops) on my own. It is a B2B software product for shuttle and valet route management.
 
 This background is the reason for YUVA. As a pilot, I saw how a fault looks from the ground. As a physicist, I want a measured value behind every diagnosis.
 
